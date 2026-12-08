@@ -1,4 +1,4 @@
-# S3LiteScale: Open-Source Firmware & Local BIA Stack for Picooc S3 Lite
+# LibreS3Lite: Open-Source Firmware & Local BIA Stack for Picooc S3 Lite
 
 An open-source project (MIT License) providing cloud-free firmware and a complete local body composition calculation stack for the **Picooc S3 Lite** Wi-Fi smart scale (`ESP8266EX` revision). It preserves **100% of the scale's hardware capabilities** (weight measurement, 50 kHz bioelectrical impedance analysis [BIA], RTC synchronization, offline flash buffering, on-screen Wi-Fi status icons, and button-triggered Wi-Fi reset) while routing all data through standard local-first ecosystems: MQTT with Home Assistant Auto-Discovery, JSON Webhooks, Android Health Connect / Google Fit via `openScale sync`, Apple Health, InfluxDB, and Grafana.
 
@@ -51,7 +51,7 @@ The firmware and companion scripts support **MQTT with Home Assistant Auto-Disco
 
 Body composition analytics (BMI, body fat %, total muscle %, skeletal muscle %, total body water %, bone mass, protein %, visceral fat index, BMR, metabolic age, ideal weight, and healthy zone grading) run locally via `scripts/picooc_bia.py`, `scripts/mqtt_bia_bridge.py`, or pure Home Assistant templates in `examples/home_assistant_package.yaml`. Household multi-user matching uses `±3.0 kg` / `±1.5 kg` and `±20-50 Ohm` disambiguation paired with two-way **Home Assistant Companion App Actionable Notifications** (`picooc/s3lite/assign`).
 
-Mobile health sync works cloud-free on Android via **MQTT -> `openScale sync` -> Android Health Connect -> Google Fit** (plus `Wger` and `InfluxDB` inside `openScale sync`), and on iOS via **Apple Shortcuts** reading from Home Assistant. Holding the scale's factory reset button (`cmd 0x5C`) or booting with empty Wi-Fi settings opens an English SoftAP setup portal (`S3LiteScale-Setup` at `192.168.4.1`) with unit selection and browser-based OTA firmware updates (`/update`). When Wi-Fi is unreachable, up to 64 measurements buffer in `LittleFS`.
+Mobile health sync works cloud-free on Android via **MQTT -> `openScale sync` -> Android Health Connect -> Google Fit** (plus `Wger` and `InfluxDB` inside `openScale sync`), and on iOS via **Apple Shortcuts** reading from Home Assistant. Holding the scale's factory reset button (`cmd 0x5C`) or booting with empty Wi-Fi settings opens an English SoftAP setup portal (`LibreS3Lite-Setup` at `192.168.4.1`) with unit selection and browser-based OTA firmware updates (`/update`). When Wi-Fi is unreachable, up to 64 measurements buffer in `LittleFS`.
 
 ---
 
