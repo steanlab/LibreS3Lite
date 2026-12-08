@@ -6,7 +6,18 @@ Supports metric (kg, cm) and imperial (lbs, inches or ft-in strings like 5'9").
 """
 
 import argparse
+import datetime
+import json
 import re
+
+
+def calc_age_from_birthdate(birth_date_str: str, today: datetime.date = None) -> int:
+    ref = today or datetime.date.today()
+    dob = datetime.date.fromisoformat(str(birth_date_str).strip())
+    years = ref.year - dob.year - ((ref.month, ref.day) < (dob.month, dob.day))
+    if years <= 0 or years > 120:
+        raise ValueError(f"Computed age out of range (1..120): {years}")
+    return years
 
 
 def parse_height_cm(value, imperial: bool = False) -> float:
@@ -478,16 +489,22 @@ def analyze(sex: int, age: int, height_cm: float, weight_kg: float, raw_imp: int
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Picooc S3 Lite (LibreS3Lite) BIA Reference Calculator")
     p.add_argument("--sex", type=int, required=True, help="1=Male, 0=Female")
-    p.add_argument("--age", type=int, required=True)
+    p.add_argument("--age", type=int, default=0, help="Age in years (or use --birth-date)")
+    p.add_argument("--birth-date", type=str, default="", help="Optional YYYY-MM-DD birth date")
     p.add_argument("--height", type=str, required=True, help="cm, or inches / ft-in (e.g. 5'9\") with --imperial")
     p.add_argument("--weight", type=float, required=True, help="Weight in kg (or lbs with --imperial)")
-    p.add_argument("--imp", type=int, required=True, help="Raw impedance in Ohm")
+    p.add_argument("--imp", type=int, required=True, help="Raw impedance in Ohm (0 for weight-only)")
     p.add_argument("--anchor", type=int, default=0, help="Optional persisted anchor weight (kg)")
     p.add_argument("--imperial", action="store_true", help="Treat --height as inches/ft-in and --weight as lbs")
+    p.add_argument("--json", action="store_true", help="Print JSON output")
     args = p.parse_args()
 
+    age_val = calc_age_from_birthdate(args.birth_date) if args.birth_date else args.age
     h_cm = parse_height_cm(args.height, args.imperial)
     w_kg = args.weight / 2.20462262 if args.imperial else args.weight
-    res = analyze(args.sex, args.age, h_cm, w_kg, args.imp, args.anchor)
-    for k, v in res.items():
-        print(f"{k:22s}: {v}")
+    res = analyze(args.sex, age_val, h_cm, w_kg, args.imp, args.anchor)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        for k, v in res.items():
+            print(f"{k:22s}: {v}")
