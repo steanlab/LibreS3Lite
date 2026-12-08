@@ -74,7 +74,7 @@ def calc_checksum(buf: bytes) -> int:
 | **`0x5B`** | MCU -> ESP | Session reset / clear active measurement state | `[0x5B, 0x01]` |
 | **`0x5C`** | MCU -> ESP | Hardware Wi-Fi reset button held on scale (triggers SoftAP + OTA) | `[0x5C, 0x08]` |
 | **`0x5D`** | MCU -> ESP | Check offline measurement queue status | `[0x5D, 0x00 or 0x01]` |
-| **`0x5E`** | MCU -> ESP | Store 12-byte offline measurement record | `[0x5E, 0x01]` |
+| **`0x5E`** | MCU -> ESP | Store 12-byte offline measurement record | `[0x5E, 0x01 or 0x00]` |
 
 ### 3.4 `0x5A` Status Codes
 
@@ -98,4 +98,4 @@ esptool.py --port /dev/ttyUSB0 --baud 230400 erase_flash
 esptool.py --port /dev/ttyUSB0 --baud 230400 write_flash -fm dout 0x00000 firmware.bin
 ```
 
-Subsequent updates do not require opening the scale again: hold the scale's reset button (`0x5C`), connect to `S3LiteScale-Setup`, and upload a new `.bin` through `http://192.168.4.1/update`.
+Subsequent updates do not require opening the scale again: hold the scale's reset button (`0x5C`), connect to `LibreS3Lite-Setup` (WPA2 password `libres3lite`), open `http://192.168.4.1/update` (default login `admin` / `libres3lite`), and upload a new `.bin` firmware image.
