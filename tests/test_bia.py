@@ -29,7 +29,8 @@ class TestPicoocBia(unittest.TestCase):
         self.assertEqual(r1["body_fat_pct"], 14.7)
         self.assertEqual(r1["muscle_pct"], 80.8)
         self.assertEqual(r1["water_pct"], 61.1)
-        self.assertEqual(r1["bone_mass_kg"], 2.7)
+        self.assertEqual(r1["bone_mass_kg"], 2.72)
+        self.assertEqual(round(r1["bone_mass_kg"], 1), 2.7)
         self.assertEqual(r1["protein_pct"], 19.7)
         self.assertEqual(r1["skeletal_muscle_pct"], 49.1)
         self.assertEqual(r1["visceral_fat"], 4)
@@ -41,6 +42,8 @@ class TestPicoocBia(unittest.TestCase):
         self.assertEqual(r2["body_fat_pct"], 14.6)
         self.assertEqual(r2["muscle_pct"], 80.9)
         self.assertEqual(r2["water_pct"], 61.2)
+        self.assertEqual(r2["bone_mass_kg"], 2.72)
+        self.assertEqual(round(r2["bone_mass_kg"], 1), 2.7)
         self.assertEqual(r2["bmr_kcal"], 1533)
         self.assertEqual(r2["metabolic_age"], 40)
 
