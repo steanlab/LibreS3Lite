@@ -1,0 +1,35 @@
+# Firmware dumps and Android packages (NEVER commit raw dumps with Wi-Fi credentials)
+*.bin
+*.elf
+*.apk
+*.xapk
+*.apks
+*backup*
+*dump*
+
+# Local secrets and config
+secrets.h
+include/secrets.h
+data/config.json
+.env
+
+# PlatformIO / Arduino / IDE build artifacts
+.pio/
+.vscode/
+build/
+dist/
+
+# Python / temporary analysis files
+__pycache__/
+*.pyc
+picooc_disasm*.txt
+picooc_bia*.txt
+picooc_proto_clue.txt
+picooc_summary.txt
+strings_all.txt
+src_out/
+src_bad/
+unpacked*/
+xapk_unpacked/
+jadx_tool/
+jadx.zip
