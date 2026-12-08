@@ -3,17 +3,19 @@
 #include <ESP8266WebServer.h>
 #include <ESP8266HTTPClient.h>
 #include <ESP8266HTTPUpdateServer.h>
+#include <DNSServer.h>
 #include <WiFiClient.h>
 #include <PubSubClient.h>
 #include <LittleFS.h>
 #include <ArduinoJson.h>
 #include <time.h>
 
-#define FW_VERSION "1.0.2"
+#define FW_VERSION "1.1.0"
 #define UART0_BAUD 9600
 #define UART1_BAUD 115200
 #define OFFLINE_TIMEOUT_MS 18000UL
 #define FAST_WIFI_TIMEOUT_MS 4000UL
+#define PORTAL_IDLE_TIMEOUT_MS 300000UL
 #define MAX_OFFLINE_RECORDS 64
 
 #define DEFAULT_AP_PASS "libres3lite"
@@ -43,6 +45,7 @@ struct Config {
 
   char webhookUrl[128] = "";
   char ntpServer[64]   = "pool.ntp.org";
+  float minWeightKg    = 3.0f;
 
   char webUser[25]     = "admin";
   char webPass[33]     = DEFAULT_AP_PASS;
@@ -63,9 +66,12 @@ WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
 ESP8266WebServer server(80);
 ESP8266HTTPUpdateServer httpUpdater;
+DNSServer dnsServer;
 
 bool fsMounted             = false;
 bool apConfigMode          = false;
+bool staPortalMode         = false;
+bool webRoutesReady        = false;
 bool sessionHasMeasurement = false;
 bool sessionUploadDone     = false;
 bool sessionSavedOffline   = false;
@@ -73,11 +79,13 @@ bool sessionPersistFailed  = false;
 bool wifiResetRequested    = false;
 bool discoveryPublished    = false;
 bool fallbackScanTried     = false;
+bool otaCommandPending     = false;
 
 uint16_t nextRecordSeq     = 1;
 uint32_t bootMs            = 0;
 uint32_t measReceivedMs    = 0;
 uint32_t lastUploadTryMs   = 0;
+uint32_t portalStartMs     = 0;
 OfflineRecord currentMeas  = {0, 0, 0, 0, 0, 0, 0, 0};
 
 void pollUart0();
@@ -149,6 +157,14 @@ uint8_t configuredDestinationsMask() {
   return mask;
 }
 
+String otaCommandTopic() {
+  return String(cfg.mqttTopic) + "/ota";
+}
+
+String otaStatusTopic() {
+  return String(cfg.mqttTopic) + "/ota/status";
+}
+
 bool mountLittleFsSafe() {
   LittleFSConfig lfsCfg;
   lfsCfg.setAutoFormat(false);
@@ -195,6 +211,9 @@ void loadConfig() {
 
     strlcpy(cfg.webhookUrl, doc["webhookUrl"] | "", sizeof(cfg.webhookUrl));
     strlcpy(cfg.ntpServer, doc["ntpServer"] | "pool.ntp.org", sizeof(cfg.ntpServer));
+    if (!doc["minWeightKg"].isNull()) {
+      cfg.minWeightKg = doc["minWeightKg"].as<float>();
+    }
     strlcpy(cfg.webUser, doc["webUser"] | "admin", sizeof(cfg.webUser));
     strlcpy(cfg.webPass, doc["webPass"] | DEFAULT_AP_PASS, sizeof(cfg.webPass));
   }
@@ -227,6 +246,7 @@ bool saveConfig() {
 
   doc["webhookUrl"] = cfg.webhookUrl;
   doc["ntpServer"] = cfg.ntpServer;
+  doc["minWeightKg"] = cfg.minWeightKg;
   doc["webUser"] = cfg.webUser;
   doc["webPass"] = cfg.webPass;
 
@@ -302,7 +322,7 @@ bool writeQueueAtomically(const OfflineRecord* recs, size_t count) {
   return LittleFS.rename("/queue.tmp", "/queue.bin");
 }
 
-// ===================== SOFTAP CONFIG & WEB OTA PORTAL =====================
+// ===================== WEB PORTAL, CAPTIVE PORTAL & OTA =====================
 String htmlEscape(const char* s) {
   String out = String(s);
   out.replace("&", "&amp;");
@@ -320,36 +340,46 @@ bool ensureWebAuth() {
   return true;
 }
 
-void startConfigPortal() {
-  if (apConfigMode) return;
-  apConfigMode = true;
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP("LibreS3Lite-Setup", DEFAULT_AP_PASS);
-  DBG("SoftAP started: LibreS3Lite-Setup (192.168.4.1)");
+void setupWebRoutes() {
+  if (webRoutesReady) return;
+  webRoutesReady = true;
 
   server.on("/", HTTP_GET, []() {
     if (!ensureWebAuth()) return;
+    portalStartMs = millis();
+
     String fsBanner = fsMounted
-      ? "<p>Offline queue records: " + String(getOfflineCount()) + "</p>"
+      ? "<p>Offline queue records: <b>" + String(getOfflineCount()) + "</b> (<a href='/queue.json'>download JSON</a>)</p>"
       : "<p style='color:#b00'><b>Warning:</b> LittleFS is unformatted or failed to mount. Saving settings will initialize storage.</p>";
+    String modeBanner = staPortalMode
+      ? "<p style='color:#060'><b>LAN OTA Mode active</b> (auto-reboot after 5 min idle). IP: " + WiFi.localIP().toString() + "</p>"
+      : "<p>SoftAP Setup Mode (<code>LibreS3Lite-Setup</code>)</p>";
+
     String passHint = (strlen(cfg.pass) > 0) ? "(saved, leave blank to keep)" : "(not set)";
     String mpassHint = (strlen(cfg.mqttPass) > 0) ? "(saved, leave blank to keep)" : "(not set)";
-    String wpassHint = "(saved, leave blank to keep)";
 
     String h = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-               "<style>body{font-family:sans-serif;max-width:480px;margin:20px auto;padding:0 12px}"
-               "input{width:100%;padding:6px;margin:4px 0 12px;box-sizing:border-box}"
+               "<style>body{font-family:sans-serif;max-width:520px;margin:20px auto;padding:0 12px}"
+               "input,select{width:100%;padding:6px;margin:4px 0 12px;box-sizing:border-box}"
                "input[type=checkbox]{width:auto;margin-right:6px}"
-               "button{padding:10px 16px;font-size:15px}</style></head><body>"
-               "<h2>LibreS3Lite Setup (v" FW_VERSION ")</h2>" + fsBanner +
-               "<form method='POST' action='/save'>"
-               "Wi-Fi SSID:<input name='ssid' value='" + htmlEscape(cfg.ssid) + "'>"
+               "button{padding:9px 14px;font-size:14px;margin:4px 4px 4px 0}"
+               ".box{background:#f5f5f5;padding:10px;border-radius:6px;margin:10px 0}</style></head><body>"
+               "<h2>LibreS3Lite Setup (v" FW_VERSION ")</h2>" + modeBanner + fsBanner +
+               "<div class='box'>"
+               "<button type='button' onclick='scanWifi()'>Scan Wi-Fi</button>"
+               "<button type='button' onclick='testConn()'>Test Connection</button>"
+               "<a href='/status'><button type='button'>System Status</button></a>"
+               "<a href='/update'><button type='button'>OTA Update</button></a>"
+               "<div id='diag' style='margin-top:8px;font-size:13px'></div>"
+               "<select id='nets' style='display:none' onchange='pickNet(this.value)'></select>"
+               "</div>"
+               "<form id='cfgForm' method='POST' action='/save'>"
+               "Wi-Fi SSID:<input id='ssid' name='ssid' value='" + htmlEscape(cfg.ssid) + "'>"
                "Wi-Fi Password:<input name='pass' type='password' placeholder='" + passHint + "'>"
-               "Static IP (leave blank for DHCP):<input name='ip' value='" + htmlEscape(cfg.staticIp) + "'>"
-               "Gateway:<input name='gw' value='" + htmlEscape(cfg.gateway) + "'>"
-               "Subnet Mask:<input name='sn' value='" + htmlEscape(cfg.subnet) + "'>"
-               "DNS Server:<input name='dns' value='" + htmlEscape(cfg.dns) + "'>"
+               "Static IP (leave blank for DHCP):<input id='ip' name='ip' value='" + htmlEscape(cfg.staticIp) + "'>"
+               "Gateway:<input id='gw' name='gw' value='" + htmlEscape(cfg.gateway) + "'>"
+               "Subnet Mask:<input id='sn' name='sn' value='" + htmlEscape(cfg.subnet) + "'>"
+               "DNS Server:<input id='dns' name='dns' value='" + htmlEscape(cfg.dns) + "'>"
                "MQTT Host (leave blank to disable):<input name='mhost' value='" + htmlEscape(cfg.mqttHost) + "'>"
                "MQTT Port:<input name='mport' value='" + String(cfg.mqttPort) + "'>"
                "MQTT User:<input name='muser' value='" + htmlEscape(cfg.mqttUser) + "'>"
@@ -358,15 +388,181 @@ void startConfigPortal() {
                "MQTT Topic:<input name='mtopic' value='" + htmlEscape(cfg.mqttTopic) + "'>"
                "HA MQTT Discovery (1=yes, 0=no):<input name='hadisc' value='" + String(cfg.haDiscovery ? 1 : 0) + "'>"
                "HA Discovery Units (0=Metric kg, 1=Imperial lb):<input name='imp' value='" + String(cfg.useImperial ? 1 : 0) + "'>"
+               "Min Weight Filter (kg, 0 disables):<input name='minw' value='" + String(cfg.minWeightKg, 1) + "'>"
                "HTTP Webhook URL (http:// only, optional):<input name='wh' value='" + htmlEscape(cfg.webhookUrl) + "'>"
-               "NTP Server:<input name='ntp' value='" + htmlEscape(cfg.ntpServer) + "'>"
+               "NTP Server (router IP recommended):<input name='ntp' value='" + htmlEscape(cfg.ntpServer) + "'>"
                "Portal/OTA Username:<input name='wuser' value='" + htmlEscape(cfg.webUser) + "'>"
-               "Portal/OTA Password:<input name='wpass' type='password' placeholder='" + wpassHint + "'>"
+               "Portal/OTA Password:<input name='wpass' type='password' placeholder='(saved, leave blank to keep)'>"
                "<button type='submit'>Save &amp; Reboot</button></form>"
-               "<p><a href='/update'>Firmware OTA Update</a></p>"
-               "<form method='POST' action='/format' onsubmit='return confirm(\"Format LittleFS and erase config + queue?\")'>"
-               "<button type='submit'>Format LittleFS</button></form></body></html>";
+               "<form method='POST' action='/clear_queue' style='display:inline' onsubmit='return confirm(\"Clear offline measurement queue?\")'>"
+               "<button type='submit'>Clear Queue Only</button></form>"
+               "<form method='POST' action='/format' style='display:inline' onsubmit='return confirm(\"Format LittleFS and erase config + queue?\")'>"
+               "<button type='submit'>Format LittleFS</button></form>"
+               "<script>"
+               "function pickNet(v){if(v)document.getElementById('ssid').value=v;}"
+               "function scanWifi(){var d=document.getElementById('diag');d.textContent='Scanning...';"
+               "fetch('/scan').then(r=>r.json()).then(a=>{var s=document.getElementById('nets');s.innerHTML='<option value=\"\">-- Select network --</option>';"
+               "a.forEach(n=>{var o=document.createElement('option');o.value=n.ssid;o.textContent=n.ssid+' ('+n.rssi+' dBm)';s.appendChild(o);});"
+               "s.style.display='block';d.textContent='Found '+a.length+' networks';}).catch(e=>{d.textContent='Scan failed: '+e;});}"
+               "function fillDhcp(j){document.getElementById('ip').value=j.ip;document.getElementById('gw').value=j.gw;"
+               "document.getElementById('sn').value=j.sn;document.getElementById('dns').value=j.dns;}"
+               "function testConn(){var d=document.getElementById('diag');d.textContent='Testing Wi-Fi & MQTT (up to 8s)...';"
+               "var fd=new FormData(document.getElementById('cfgForm'));"
+               "fetch('/test',{method:'POST',body:fd}).then(r=>r.json()).then(j=>{"
+               "if(!j.wifi_ok){d.innerHTML='Wi-Fi failed (status '+j.wifi_status+')';return;}"
+               "var msg='Wi-Fi OK! IP '+j.ip+' ('+j.rssi+' dBm)';"
+               "if(j.mqtt_tested){msg+=(j.mqtt_ok?' | MQTT OK':' | MQTT failed rc='+j.mqtt_rc);}"
+               "d.innerHTML=msg+' <button type=\"button\" id=\"useDhcp\">Use DHCP IP as Static</button>';"
+               "document.getElementById('useDhcp').onclick=function(){fillDhcp(j);};"
+               "}).catch(e=>{d.textContent='Test error: '+e;});}"
+               "</script></body></html>";
     server.send(200, "text/html", h);
+  });
+
+  server.on("/scan", HTTP_GET, []() {
+    if (!ensureWebAuth()) return;
+    portalStartMs = millis();
+    int n = WiFi.scanNetworks();
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+    for (int i = 0; i < n; i++) {
+      if (WiFi.SSID(i).length() == 0) continue;
+      JsonObject obj = arr.add<JsonObject>();
+      obj["ssid"] = WiFi.SSID(i);
+      obj["rssi"] = WiFi.RSSI(i);
+      obj["ch"] = WiFi.channel(i);
+    }
+    WiFi.scanDelete();
+    String out;
+    serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+
+  server.on("/test", HTTP_POST, []() {
+    if (!ensureWebAuth()) return;
+    portalStartMs = millis();
+
+    String tSsid = server.hasArg("ssid") && server.arg("ssid").length() > 0 ? server.arg("ssid") : String(cfg.ssid);
+    String tPass = server.hasArg("pass") && server.arg("pass").length() > 0 ? server.arg("pass") : String(cfg.pass);
+    String tIp   = server.hasArg("ip") ? server.arg("ip") : String(cfg.staticIp);
+    String tGw   = server.hasArg("gw") ? server.arg("gw") : String(cfg.gateway);
+    String tSn   = server.hasArg("sn") && server.arg("sn").length() > 0 ? server.arg("sn") : String(cfg.subnet);
+    String tDns  = server.hasArg("dns") ? server.arg("dns") : String(cfg.dns);
+
+    String tMhost = server.hasArg("mhost") ? server.arg("mhost") : String(cfg.mqttHost);
+    uint16_t tMport = (server.hasArg("mport") && server.arg("mport").toInt() > 0)
+      ? (uint16_t)server.arg("mport").toInt() : cfg.mqttPort;
+    String tMuser = server.hasArg("muser") ? server.arg("muser") : String(cfg.mqttUser);
+    String tMpass = server.hasArg("clear_mpass") ? String("") :
+      (server.hasArg("mpass") && server.arg("mpass").length() > 0 ? server.arg("mpass") : String(cfg.mqttPass));
+
+    bool connectedAlready = (WiFi.status() == WL_CONNECTED && staPortalMode);
+    if (!connectedAlready) {
+      WiFi.disconnect(false);
+      IPAddress ip, gw, sn, dns;
+      if (tIp.length() > 0 && ip.fromString(tIp) && gw.fromString(tGw) && sn.fromString(tSn)) {
+        if (!dns.fromString(tDns)) dns = gw;
+        WiFi.config(ip, gw, sn, dns);
+      } else {
+        WiFi.config(0U, 0U, 0U);
+      }
+      WiFi.begin(tSsid.c_str(), tPass.c_str());
+      uint32_t t0 = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - t0 < 8000) {
+        delay(100);
+        pollUart0();
+      }
+    }
+
+    JsonDocument doc;
+    bool wifiOk = (WiFi.status() == WL_CONNECTED);
+    doc["wifi_ok"] = wifiOk;
+    doc["wifi_status"] = (int)WiFi.status();
+
+    if (wifiOk) {
+      doc["ip"] = WiFi.localIP().toString();
+      doc["gw"] = WiFi.gatewayIP().toString();
+      doc["sn"] = WiFi.subnetMask().toString();
+      doc["dns"] = WiFi.dnsIP().toString();
+      doc["rssi"] = WiFi.RSSI();
+
+      if (tMhost.length() > 0) {
+        doc["mqtt_tested"] = true;
+        mqtt.setServer(tMhost.c_str(), tMport);
+        String cid = "s3lite-test-" + String(ESP.getChipId(), HEX);
+        bool mok = (tMuser.length() > 0)
+          ? mqtt.connect(cid.c_str(), tMuser.c_str(), tMpass.c_str())
+          : mqtt.connect(cid.c_str());
+        doc["mqtt_ok"] = mok;
+        doc["mqtt_rc"] = mqtt.state();
+        if (mok) mqtt.disconnect();
+      } else {
+        doc["mqtt_tested"] = false;
+      }
+    }
+
+    if (!connectedAlready && apConfigMode) {
+      WiFi.disconnect(false);
+    }
+
+    String out;
+    serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+
+  server.on("/status", HTTP_GET, []() {
+    if (!ensureWebAuth()) return;
+    portalStartMs = millis();
+
+    FSInfo fsInfo;
+    String fsStr = "unmounted";
+    if (fsMounted && LittleFS.info(fsInfo)) {
+      fsStr = String(fsInfo.usedBytes) + " / " + String(fsInfo.totalBytes) + " bytes used";
+    }
+    String h = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+               "<style>body{font-family:sans-serif;max-width:480px;margin:20px auto;padding:0 12px}</style></head><body>"
+               "<h2>LibreS3Lite Status</h2>"
+               "<p>Firmware: v" FW_VERSION "</p>"
+               "<p>MAC: " + WiFi.macAddress() + "</p>"
+               "<p>Chip ID: 0x" + String(ESP.getChipId(), HEX) + "</p>"
+               "<p>Free Heap: " + String(ESP.getFreeHeap()) + " bytes</p>"
+               "<p>LittleFS: " + fsStr + "</p>"
+               "<p>Offline Queue: " + String(getOfflineCount()) + " / " + String(MAX_OFFLINE_RECORDS) + "</p>"
+               "<p>Cached Channel: " + String(cfg.channel) + "</p>"
+               "<p>STA IP: " + WiFi.localIP().toString() + " (RSSI " + String(WiFi.RSSI()) + " dBm)</p>"
+               "<p>MQTT OTA Topic: <code>" + htmlEscape(otaCommandTopic().c_str()) + "</code></p>"
+               "<p><a href='/'>Back to Setup</a> | <a href='/queue.json'>Download Queue JSON</a></p>"
+               "<form method='POST' action='/reboot'><button type='submit'>Reboot Scale Wi-Fi</button></form>"
+               "</body></html>";
+    server.send(200, "text/html", h);
+  });
+
+  server.on("/queue.json", HTTP_GET, []() {
+    if (!ensureWebAuth()) return;
+    portalStartMs = millis();
+
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+    if (fsMounted && LittleFS.exists("/queue.bin")) {
+      File f = LittleFS.open("/queue.bin", "r");
+      if (f) {
+        OfflineRecord rec;
+        while (f.read((uint8_t*)&rec, sizeof(OfflineRecord)) == sizeof(OfflineRecord)) {
+          if (!isValidRecord(rec)) continue;
+          JsonObject o = arr.add<JsonObject>();
+          o["seq"] = rec.seq;
+          o["utc"] = rec.utc;
+          o["weight_kg"] = roundf((rec.weightRaw / 10.0f) * 10.0f) / 10.0f;
+          o["impedance_ohm"] = rec.impRaw;
+          o["pending_mask"] = rec.pendingMask;
+        }
+        f.close();
+      }
+    }
+    String out;
+    serializeJsonPretty(doc, out);
+    server.sendHeader("Content-Disposition", "attachment; filename=\"queue.json\"");
+    server.send(200, "application/json", out);
   });
 
   server.on("/save", HTTP_POST, []() {
@@ -396,6 +592,10 @@ void startConfigPortal() {
     if (server.hasArg("mtopic")) strlcpy(cfg.mqttTopic, server.arg("mtopic").c_str(), sizeof(cfg.mqttTopic));
     if (server.hasArg("hadisc")) cfg.haDiscovery = (server.arg("hadisc").toInt() != 0);
     if (server.hasArg("imp"))    cfg.useImperial = (server.arg("imp").toInt() != 0);
+    if (server.hasArg("minw")) {
+      float mw = server.arg("minw").toFloat();
+      cfg.minWeightKg = (mw < 0.0f) ? 0.0f : mw;
+    }
     if (server.hasArg("wh"))     strlcpy(cfg.webhookUrl, server.arg("wh").c_str(), sizeof(cfg.webhookUrl));
     if (server.hasArg("ntp"))    strlcpy(cfg.ntpServer, server.arg("ntp").c_str(), sizeof(cfg.ntpServer));
     if (server.hasArg("wuser") && server.arg("wuser").length() > 0) {
@@ -417,6 +617,12 @@ void startConfigPortal() {
     ESP.restart();
   });
 
+  server.on("/clear_queue", HTTP_POST, []() {
+    if (!ensureWebAuth()) return;
+    if (fsMounted) LittleFS.remove("/queue.bin");
+    server.send(200, "text/html", "Offline queue cleared. <a href='/'>Back</a>");
+  });
+
   server.on("/format", HTTP_POST, []() {
     if (!ensureWebAuth()) return;
     LittleFS.format();
@@ -426,11 +632,61 @@ void startConfigPortal() {
     ESP.restart();
   });
 
+  server.on("/reboot", HTTP_POST, []() {
+    if (!ensureWebAuth()) return;
+    server.send(200, "text/plain", "Rebooting...");
+    delay(300);
+    ESP.restart();
+  });
+
+  server.onNotFound([]() {
+    if (apConfigMode) {
+      server.sendHeader("Location", "http://192.168.4.1/", true);
+      server.send(302, "text/plain", "");
+    } else {
+      server.send(404, "text/plain", "Not Found");
+    }
+  });
+
   httpUpdater.setup(&server, "/update", cfg.webUser, cfg.webPass);
+}
+
+void startWebPortal(bool withSoftAp) {
+  portalStartMs = millis();
+  if (withSoftAp) {
+    if (apConfigMode) return;
+    apConfigMode = true;
+    staPortalMode = false;
+    WiFi.disconnect(false);
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP("LibreS3Lite-Setup", DEFAULT_AP_PASS);
+    dnsServer.start(53, "*", WiFi.softAPIP());
+    DBG("SoftAP + Captive Portal started: LibreS3Lite-Setup (192.168.4.1)");
+  } else {
+    if (staPortalMode || apConfigMode) return;
+    staPortalMode = true;
+    DBG("LAN OTA/Portal started on http://%s/", WiFi.localIP().toString().c_str());
+  }
+  setupWebRoutes();
   server.begin();
 }
 
 // ===================== TRANSPORT: MQTT & WEBHOOK =====================
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  if (String(topic) != otaCommandTopic()) return;
+  char buf[32];
+  size_t copyLen = (length < sizeof(buf) - 1) ? length : (sizeof(buf) - 1);
+  memcpy(buf, payload, copyLen);
+  buf[copyLen] = '\0';
+
+  if (strcmp(buf, "1") == 0 || strcasecmp(buf, "on") == 0 ||
+      strcasecmp(buf, "true") == 0 || strcasecmp(buf, "ota") == 0 ||
+      strstr(buf, "\"ota\":true") != nullptr) {
+    otaCommandPending = true;
+    DBG("MQTT OTA trigger received");
+  }
+}
+
 String buildMeasurementJson(const OfflineRecord& rec, bool isOffline) {
   float wKg = roundf((rec.weightRaw / 10.0f) * 10.0f) / 10.0f;
   float wLbs = roundf((wKg * 2.20462262f) * 10.0f) / 10.0f;
@@ -444,6 +700,7 @@ String buildMeasurementJson(const OfflineRecord& rec, bool isOffline) {
   doc["rts_s"]         = rec.rtsS;
   doc["offline"]       = isOffline;
   doc["seq"]           = rec.seq;
+  doc["boot_ms"]       = millis() - bootMs;
   doc["rssi"]          = WiFi.RSSI();
   doc["mac"]           = WiFi.macAddress();
   doc["fw"]            = FW_VERSION;
@@ -490,6 +747,7 @@ void publishHaDiscoveryIfNeeded() {
   }
   pubSensor("impedance", "Impedance", "Ohm", "", "{{ value_json.impedance_ohm }}", "mdi:ohm");
   pubSensor("rssi", "Wi-Fi Signal", "dBm", "signal_strength", "{{ value_json.rssi }}", "");
+  pubSensor("boot_ms", "Upload Duration", "ms", "duration", "{{ value_json.boot_ms }}", "mdi:timer-outline");
   discoveryPublished = true;
 }
 
@@ -499,13 +757,32 @@ bool ensureMqttConnected() {
 
   mqtt.setServer(cfg.mqttHost, cfg.mqttPort);
   mqtt.setBufferSize(768);
+  mqtt.setCallback(mqttCallback);
   String clientId = "s3lite-" + String(ESP.getChipId(), HEX);
 
   bool ok = (strlen(cfg.mqttUser) > 0)
     ? mqtt.connect(clientId.c_str(), cfg.mqttUser, cfg.mqttPass)
     : mqtt.connect(clientId.c_str());
   if (ok) {
+    mqtt.subscribe(otaCommandTopic().c_str());
     publishHaDiscoveryIfNeeded();
+    uint32_t t0 = millis();
+    while (!otaCommandPending && millis() - t0 < 60) {
+      mqtt.loop();
+      pollUart0();
+      delay(5);
+    }
+    if (otaCommandPending) {
+      mqtt.publish(otaCommandTopic().c_str(), "", true);
+      JsonDocument otaDoc;
+      otaDoc["active"] = true;
+      otaDoc["ip"] = WiFi.localIP().toString();
+      otaDoc["url"] = "http://" + WiFi.localIP().toString() + "/update";
+      String otaOut;
+      serializeJson(otaDoc, otaOut);
+      mqtt.publish(otaStatusTopic().c_str(), otaOut.c_str(), false);
+      mqtt.loop();
+    }
   }
   return ok;
 }
@@ -645,12 +922,19 @@ void handleUartPacket(const uint8_t* pkt, uint8_t len) {
         currentMeas.seq       = nextRecordSeq++;
         sealRecord(currentMeas);
 
+        float wKg = currentMeas.weightRaw / 10.0f;
         sessionHasMeasurement = true;
-        sessionUploadDone = false;
         sessionSavedOffline = false;
         sessionPersistFailed = false;
         measReceivedMs = millis();
-        DBG("RX 0x54: weightRaw=%u impRaw=%u utc=0x%08x", currentMeas.weightRaw, currentMeas.impRaw, currentMeas.utc);
+
+        if (cfg.minWeightKg > 0.0f && wKg < cfg.minWeightKg) {
+          sessionUploadDone = true;
+          DBG("RX 0x54 ignored (%.1f kg < min %.1f kg)", wKg, cfg.minWeightKg);
+        } else {
+          sessionUploadDone = false;
+          DBG("RX 0x54: weightRaw=%u impRaw=%u utc=0x%08x", currentMeas.weightRaw, currentMeas.impRaw, currentMeas.utc);
+        }
       }
       sendCmdAck(0x54);
       break;
@@ -678,7 +962,7 @@ void handleUartPacket(const uint8_t* pkt, uint8_t len) {
 
     case 0x5A: { // Status poll from Holtek MCU
       uint8_t status = 1;
-      if (wifiResetRequested || apConfigMode) {
+      if (wifiResetRequested || apConfigMode || staPortalMode || otaCommandPending) {
         status = 8;
       } else if (sessionUploadDone) {
         status = 6; // Upload OK
@@ -704,7 +988,7 @@ void handleUartPacket(const uint8_t* pkt, uint8_t len) {
     case 0x5C: { // Scale reset button held -> SoftAP setup + OTA
       wifiResetRequested = true;
       sendCmdAckByte(0x5C, 0x08);
-      startConfigPortal();
+      startWebPortal(true);
       break;
     }
 
@@ -723,7 +1007,11 @@ void handleUartPacket(const uint8_t* pkt, uint8_t len) {
         rec.impRaw    = ((uint16_t)pkt[9] << 8) | pkt[10];
         rec.rtsS      = pkt[11];
         rec.pendingMask = configuredDestinationsMask();
-        ok = pushOfflineRecord(rec);
+        if (cfg.minWeightKg > 0.0f && (rec.weightRaw / 10.0f) < cfg.minWeightKg) {
+          ok = true;
+        } else {
+          ok = pushOfflineRecord(rec);
+        }
       }
       sendCmdAckByte(0x5E, ok ? 0x01 : 0x00);
       break;
@@ -815,7 +1103,7 @@ void setup() {
 
   loadConfig();
   if (strlen(cfg.ssid) == 0) {
-    startConfigPortal();
+    startWebPortal(true);
   } else {
     startFastWifi();
   }
@@ -825,7 +1113,17 @@ void loop() {
   pollUart0();
 
   if (apConfigMode) {
+    dnsServer.processNextRequest();
     server.handleClient();
+    return;
+  }
+
+  if (staPortalMode) {
+    server.handleClient();
+    if (millis() - portalStartMs > PORTAL_IDLE_TIMEOUT_MS) {
+      DBG("LAN OTA/Portal idle timeout, rebooting");
+      ESP.restart();
+    }
     return;
   }
 
@@ -842,6 +1140,11 @@ void loop() {
       cacheWifiChannelIfChanged();
       if (flushOfflineQueue()) {
         if (dispatchRecordPartial(currentMeas, false, false)) {
+          if (otaCommandPending) {
+            otaCommandPending = false;
+            startWebPortal(false);
+            return;
+          }
           sessionUploadDone = true;
           DBG("Upload OK in %lu ms -> status=6", millis() - bootMs);
         }
