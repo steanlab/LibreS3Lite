@@ -1,0 +1,50 @@
+# Optional Home Assistant Companion App actionable notifications for mqtt_bia_bridge.py
+# Note: mqtt_bia_bridge.py already exposes native "Next Weigh-In Profile" and
+# "Assign Pending Weigh-In" select entities automatically via MQTT Discovery.
+# Use this file only if you also want mobile push notifications on ambiguous weigh-ins.
+
+automation:
+  - alias: "Picooc Ambiguous Weigh-In Notification (Companion App)"
+    trigger:
+      - platform: mqtt
+        topic: "picooc/s3lite/unassigned"
+    action:
+      - service: notify.notify
+        data:
+          title: "New Scale Measurement"
+          message: "Recorded {{ trigger.payload_json.weight_kg }} kg / {{ trigger.payload_json.weight_lbs }} lb ({{ trigger.payload_json.impedance_ohm }} Ohm). Assign profile?"
+          data:
+            actions:
+              - action: "PICOOC_ASSIGN_ALEX"
+                title: "Assign to Alex"
+              - action: "PICOOC_ASSIGN_SECOND"
+                title: "Assign to Second User"
+              - action: "PICOOC_ASSIGN_GUEST"
+                title: "Guest / Ignore"
+
+  - alias: "Picooc Ambiguous Weigh-In Action Handler"
+    trigger:
+      - platform: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "PICOOC_ASSIGN_ALEX"
+      - platform: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "PICOOC_ASSIGN_SECOND"
+      - platform: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "PICOOC_ASSIGN_GUEST"
+    action:
+      - service: mqtt.publish
+        data:
+          topic: "picooc/s3lite/assign"
+          payload: >
+            {% if trigger.event.data.action == 'PICOOC_ASSIGN_ALEX' %}
+              {"user_id": "alex"}
+            {% elif trigger.event.data.action == 'PICOOC_ASSIGN_SECOND' %}
+              {"user_id": "second"}
+            {% else %}
+              {"user_id": "guest"}
+            {% endif %}
