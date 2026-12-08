@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Picooc S3 Lite: Body Composition (BIA) Reference Calculator
+Picooc S3 Lite (LibreS3Lite): Body Composition (BIA) Reference Calculator
 Reverse-engineered from libPicooc.so (White/European algorithm branch).
 Supports metric (kg, cm) and imperial (lbs, inches or ft-in strings like 5'9").
 """
@@ -11,17 +11,26 @@ import re
 
 def parse_height_cm(value, imperial: bool = False) -> float:
     """Parse height in cm, or ft-in / inches when imperial=True."""
+    if value is None or isinstance(value, bool):
+        raise ValueError("Height must be a positive number or ft-in string")
     if isinstance(value, (int, float)):
-        return float(value) * 2.54 if imperial else float(value)
-    s = str(value).strip().lower().replace('"', "").replace("in", "")
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*(?:'|ft|-|\s)\s*(\d+(?:\.\d+)?)$", s)
-    if m:
-        feet = float(m.group(1))
-        inches = float(m.group(2))
-        return (feet * 12.0 + inches) * 2.54
-    s_clean = s.replace("'", "").replace("ft", "").strip()
-    num = float(s_clean)
-    return num * 2.54 if imperial else num
+        height_cm = float(value) * 2.54 if imperial else float(value)
+    else:
+        s = str(value).strip().lower().replace('"', "").replace("in", "")
+        if not s:
+            raise ValueError("Height cannot be empty")
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*(?:'|ft|-|\s)\s*(\d+(?:\.\d+)?)$", s)
+        if m:
+            feet = float(m.group(1))
+            inches = float(m.group(2))
+            height_cm = (feet * 12.0 + inches) * 2.54
+        else:
+            s_clean = s.replace("'", "").replace("ft", "").strip()
+            num = float(s_clean)
+            height_cm = num * 2.54 if imperial else num
+    if height_cm <= 0:
+        raise ValueError(f"Height must be positive, got {height_cm}")
+    return height_cm
 
 
 def format_ft_in(height_cm: float) -> str:
@@ -205,6 +214,8 @@ def calc_skeletal_muscle_pct(sex: int, age: int, imp: int, height_cm: float, wei
 
 
 def calc_visceral_fat(age: int, imp: int, bmi: float) -> int:
+    if imp <= 0 or bmi <= 0:
+        return 0
     raw = int((940.0 * (10.0 * bmi) + 31.0 * imp + 1049.0 * age - 210772.0) / 1000.0)
     raw = max(0, min(raw, 65535))
     raw -= raw % 10
@@ -386,8 +397,53 @@ def grade_body_fat(sex: int, age: int, fat_pct: float) -> str:
 
 
 def analyze(sex: int, age: int, height_cm: float, weight_kg: float, raw_imp: int, anchor_weight: int = 0) -> dict:
+    if sex not in (0, 1):
+        raise ValueError(f"sex must be 1 (Male) or 0 (Female), got {sex}")
+    if age <= 0 or age > 120:
+        raise ValueError(f"age must be in 1..120, got {age}")
+    if height_cm <= 0:
+        raise ValueError(f"height_cm must be positive, got {height_cm}")
+    if weight_kg <= 0:
+        raise ValueError(f"weight_kg must be positive, got {weight_kg}")
+    if raw_imp < 0:
+        raise ValueError(f"raw_imp cannot be negative, got {raw_imp}")
+
     imp = smooth_impedance(raw_imp)
     bmi = weight_kg / ((height_cm / 100.0) ** 2)
+    ideal_weight_kg = calc_ideal_weight_kg(sex, age, height_cm)
+
+    base = {
+        "weight_kg": round(weight_kg, 1),
+        "weight_lbs": round(weight_kg * 2.20462262, 1),
+        "height_cm": round(height_cm, 1),
+        "height_ft_in": format_ft_in(height_cm),
+        "raw_imp_ohm": raw_imp,
+        "smoothed_imp_ohm": imp,
+        "bmi": round(bmi, 1),
+        "bmi_status": grade_bmi(bmi),
+        "ideal_weight_kg": ideal_weight_kg,
+        "ideal_weight_lbs": round(ideal_weight_kg * 2.20462262, 1),
+    }
+
+    if imp <= 0:
+        base.update({
+            "body_fat_pct": None,
+            "body_fat_status": "No BIA",
+            "muscle_pct": None,
+            "skeletal_muscle_pct": None,
+            "water_pct": None,
+            "bone_mass_kg": None,
+            "bone_mass_lbs": None,
+            "protein_pct": None,
+            "visceral_fat": None,
+            "visceral_fat_status": "No BIA",
+            "bmr_kcal": None,
+            "metabolic_age": None,
+            "lean_body_mass_kg": None,
+            "lean_body_mass_lbs": None,
+        })
+        return base
+
     fat = calc_body_fat(sex, age, imp, height_cm, weight_kg, anchor_weight)
     water = calc_water_pct(sex, age, imp, height_cm, weight_kg, fat)
     bone_kg = calc_bone_mass_kg(sex, weight_kg, fat)
@@ -398,17 +454,9 @@ def analyze(sex: int, age: int, height_cm: float, weight_kg: float, raw_imp: int
     visceral = calc_visceral_fat(age, imp, bmi)
     bmr = calc_bmr(sex, age, height_cm, weight_kg, fat)
     metabolic_age = calc_metabolic_age(sex, age, bmr, weight_kg)
-    ideal_weight_kg = calc_ideal_weight_kg(sex, age, height_cm)
     ffm = round(weight_kg * (1.0 - fat / 100.0), 1)
-    return {
-        "weight_kg": round(weight_kg, 1),
-        "weight_lbs": round(weight_kg * 2.20462262, 1),
-        "height_cm": round(height_cm, 1),
-        "height_ft_in": format_ft_in(height_cm),
-        "raw_imp_ohm": raw_imp,
-        "smoothed_imp_ohm": imp,
-        "bmi": round(bmi, 1),
-        "bmi_status": grade_bmi(bmi),
+
+    base.update({
         "body_fat_pct": fat,
         "body_fat_status": grade_body_fat(sex, age, fat),
         "muscle_pct": muscle_pct,
@@ -421,15 +469,14 @@ def analyze(sex: int, age: int, height_cm: float, weight_kg: float, raw_imp: int
         "visceral_fat_status": grade_visceral_fat(visceral),
         "bmr_kcal": bmr,
         "metabolic_age": metabolic_age,
-        "ideal_weight_kg": ideal_weight_kg,
-        "ideal_weight_lbs": round(ideal_weight_kg * 2.20462262, 1),
         "lean_body_mass_kg": ffm,
         "lean_body_mass_lbs": round(ffm * 2.20462262, 1),
-    }
+    })
+    return base
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description="Picooc S3 Lite BIA Reference Calculator")
+    p = argparse.ArgumentParser(description="Picooc S3 Lite (LibreS3Lite) BIA Reference Calculator")
     p.add_argument("--sex", type=int, required=True, help="1=Male, 0=Female")
     p.add_argument("--age", type=int, required=True)
     p.add_argument("--height", type=str, required=True, help="cm, or inches / ft-in (e.g. 5'9\") with --imperial")
