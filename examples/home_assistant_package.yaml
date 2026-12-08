@@ -1,0 +1,340 @@
+# Home Assistant Package for Picooc S3 Lite (S3LiteScale)
+# Place in /config/packages/picooc_s3_lite.yaml and ensure packages are enabled in configuration.yaml
+# Edit user_id values in the second automation to match your profiles.json IDs when using mqtt_bia_bridge.py
+
+input_select:
+  picooc_unit_system:
+    name: Picooc Display Units
+    options:
+      - metric
+      - imperial
+    initial: metric
+
+input_number:
+  picooc_sex:
+    name: Picooc Sex (1 Male 0 Female)
+    min: 0
+    max: 1
+    step: 1
+    initial: 1
+  picooc_age:
+    name: Picooc Age
+    min: 5
+    max: 100
+    step: 1
+    initial: 42
+  picooc_height_cm:
+    name: Picooc Height (cm)
+    min: 80
+    max: 230
+    step: 1
+    initial: 175
+  picooc_waist_cm:
+    name: Picooc Waist (cm, optional)
+    min: 40
+    max: 200
+    step: 0.5
+    initial: 80
+  picooc_hip_cm:
+    name: Picooc Hip (cm, optional)
+    min: 50
+    max: 200
+    step: 0.5
+    initial: 95
+
+mqtt:
+  sensor:
+    - name: "Picooc Raw Weight"
+      unique_id: picooc_raw_weight_pkg
+      state_topic: "picooc/s3lite/measurement"
+      value_template: "{{ value_json.weight_kg }}"
+      unit_of_measurement: "kg"
+      device_class: weight
+      state_class: measurement
+
+    - name: "Picooc Raw Weight (lbs)"
+      unique_id: picooc_raw_weight_lbs_pkg
+      state_topic: "picooc/s3lite/measurement"
+      value_template: "{{ value_json.weight_lbs }}"
+      unit_of_measurement: "lb"
+      device_class: weight
+      state_class: measurement
+
+    - name: "Picooc Raw Impedance"
+      unique_id: picooc_raw_impedance_pkg
+      state_topic: "picooc/s3lite/measurement"
+      value_template: "{{ value_json.impedance_ohm }}"
+      unit_of_measurement: "Ohm"
+      state_class: measurement
+
+template:
+  - sensor:
+      - name: "Picooc BMI"
+        unique_id: picooc_calc_bmi
+        unit_of_measurement: "kg/m2"
+        state_class: measurement
+        state: >
+          {% set w = states('sensor.picooc_raw_weight') | float(0) %}
+          {% set h = states('input_number.picooc_height_cm') | float(175) %}
+          {% if w > 0 and h > 0 %}
+            {{ (w / ((h / 100.0) ** 2)) | round(1) }}
+          {% else %}
+            0
+          {% endif %}
+
+      - name: "Picooc Body Fat"
+        unique_id: picooc_calc_body_fat
+        unit_of_measurement: "%"
+        state_class: measurement
+        state: >
+          {% set w = states('sensor.picooc_raw_weight') | float(0) %}
+          {% set raw_r = states('sensor.picooc_raw_impedance') | int(0) %}
+          {% set r = ((raw_r / 10.0) + 0.5) | int * 10 %}
+          {% set h = states('input_number.picooc_height_cm') | float(175) %}
+          {% set a = states('input_number.picooc_age') | int(35) %}
+          {% set s = states('input_number.picooc_sex') | int(1) %}
+          {% if w > 0 and r > 0 and a >= 16 %}
+            {% set aw = [1, (w | int)] | max %}
+            {% set bmi = w / ((h / 100.0) ** 2) %}
+            {% set c_base = 0.7335 if s == 1 else 0.7785 %}
+            {% set c_1 = 9.28 if s == 1 else 10.985 %}
+            {% set c_2 = 0.495 if s == 1 else 0.515 %}
+            {% set d0 = c_base + (c_1 - 0.0767 * h + 0.0635 * a) / aw - (c_2 * (h ** 2)) / (r * w) + 1.732e-5 * r - 0.01 * r / w %}
+            {% set fat_ref = d0 * 100.0 %}
+            {% set high_fat = (fat_ref * 10) | round >= 290 %}
+            {% set high_bmi = (bmi * 10) | round > 249 %}
+            {% if a <= 50 and s == 1 and not high_fat and not high_bmi %}
+              {% if r >= 700 %}{% set cr = 28 %}{% elif r >= 650 %}{% set cr = 29 %}{% elif r >= 600 %}{% set cr = 30 %}{% elif r >= 550 %}{% set cr = 31 %}{% elif r >= 500 %}{% set cr = 33 %}{% else %}{% set cr = 35 %}{% endif %}
+            {% elif a <= 50 and s == 1 and not high_fat and high_bmi %}
+              {% if r >= 700 %}{% set cr = 27 %}{% elif r >= 650 %}{% set cr = 28 %}{% elif r >= 600 %}{% set cr = 29 %}{% elif r >= 550 %}{% set cr = 30 %}{% elif r >= 500 %}{% set cr = 24 %}{% else %}{% set cr = 31 %}{% endif %}
+            {% elif a <= 50 and s == 1 and high_fat %}
+              {% if r >= 700 %}{% set cr = 19 if high_bmi else 20 %}{% elif r >= 650 %}{% set cr = 20 if high_bmi else 21 %}{% elif r >= 600 %}{% set cr = 21 if high_bmi else 22 %}{% elif r >= 550 %}{% set cr = 22 if high_bmi else 23 %}{% elif r >= 500 %}{% set cr = 23 if high_bmi else 24 %}{% else %}{% set cr = 25 %}{% endif %}
+            {% elif a <= 50 and s == 0 and not high_fat %}
+              {% if r >= 700 %}{% set cr = 33 if high_bmi else 32 %}{% elif r >= 650 %}{% set cr = 34 %}{% elif r >= 600 %}{% set cr = 35 %}{% elif r >= 550 %}{% set cr = 36 %}{% elif r >= 500 %}{% set cr = 37 %}{% else %}{% set cr = 38 %}{% endif %}
+            {% else %}
+              {% set cr = 30 %}
+            {% endif %}
+            {% set fat = (c_base + (c_1 - 0.0767 * h + 0.0635 * a) / aw - (c_2 * (h ** 2)) / (r * w) + 1.732e-5 * r - (cr / 1e8) * (r ** 2)) * 100.0 %}
+            {% set lo = 2.4 if s == 1 else 3.6 %}
+            {% set hi = 62.2 if s == 1 else 68.7 %}
+            {{ [hi, [lo, fat] | max] | min | round(1) }}
+          {% else %}
+            0
+          {% endif %}
+
+      - name: "Picooc Body Water"
+        unique_id: picooc_calc_water
+        unit_of_measurement: "%"
+        state_class: measurement
+        state: >
+          {% set w = states('sensor.picooc_raw_weight') | float(0) %}
+          {% set raw_r = states('sensor.picooc_raw_impedance') | int(0) %}
+          {% set r = ((raw_r / 10.0) + 0.5) | int * 10 %}
+          {% set h = states('input_number.picooc_height_cm') | float(175) %}
+          {% set a = states('input_number.picooc_age') | int(35) %}
+          {% set s = states('input_number.picooc_sex') | int(1) %}
+          {% if w > 0 and r > 0 and a >= 16 %}
+            {% set tbw = 0.3674 * (h ** 2) / r + 0.17531 * w - 0.11 * a + 2.83 * s + 6.53 %}
+            {% set cap = 73.8 if s == 1 else 72.8 %}
+            {{ [cap, (tbw / w) * 100.0] | min | round(1) }}
+          {% else %}
+            0
+          {% endif %}
+
+      - name: "Picooc Bone Mass"
+        unique_id: picooc_calc_bone_mass
+        unit_of_measurement: "kg"
+        device_class: weight
+        state_class: measurement
+        state: >
+          {% set w = states('sensor.picooc_raw_weight') | float(0) %}
+          {% set fat = states('sensor.picooc_body_fat') | float(0) %}
+          {% set s = states('input_number.picooc_sex') | int(1) %}
+          {% if w > 0 and fat > 0 %}
+            {% set ffm = w * (1.0 - fat / 100.0) %}
+            {% set bone = (0.05 * ffm + 0.00237 * w) if s == 1 else (0.0868 * ffm - 0.02085 * w) %}
+            {{ bone | round(2) }}
+          {% else %}
+            0
+          {% endif %}
+
+      - name: "Picooc Body Muscle"
+        unique_id: picooc_calc_muscle
+        unit_of_measurement: "%"
+        state_class: measurement
+        state: >
+          {% set w = states('sensor.picooc_raw_weight') | float(0) %}
+          {% set fat = states('sensor.picooc_body_fat') | float(0) %}
+          {% set bone = states('sensor.picooc_bone_mass') | float(0) %}
+          {% if w > 0 and fat > 0 %}
+            {{ (100.0 - fat - (bone / w) * 100.0) | round(1) }}
+          {% else %}
+            0
+          {% endif %}
+
+      - name: "Picooc Skeletal Muscle"
+        unique_id: picooc_calc_skeletal_muscle
+        unit_of_measurement: "%"
+        state_class: measurement
+        state: >
+          {% set w = states('sensor.picooc_raw_weight') | float(0) %}
+          {% set raw_r = states('sensor.picooc_raw_impedance') | int(0) %}
+          {% set r = ((raw_r / 10.0) + 0.5) | int * 10 %}
+          {% set h = states('input_number.picooc_height_cm') | float(175) %}
+          {% set a = states('input_number.picooc_age') | int(35) %}
+          {% set s = states('input_number.picooc_sex') | int(1) %}
+          {% if w > 0 and r > 0 and a >= 18 %}
+            {% if s == 1 %}
+              {% set smm = 0.3315 * (h ** 2) / r + 0.119 * w - 0.0355 * a + 4.4509 %}
+              {% set pct = (smm / w) * 100.0 %}
+              {{ [70.1, [20.1, pct] | max] | min | round(1) }}
+            {% else %}
+              {% set smm = 0.3475 * (h ** 2) / r + 0.0778 * w - 0.0355 * a + 3.1369 %}
+              {% set pct = (smm / w) * 100.0 %}
+              {{ [68.1, [15.1, pct] | max] | min | round(1) }}
+            {% endif %}
+          {% else %}
+            0
+          {% endif %}
+
+      - name: "Picooc Protein"
+        unique_id: picooc_calc_protein
+        unit_of_measurement: "%"
+        state_class: measurement
+        state: >
+          {% set w = states('sensor.picooc_raw_weight') | float(0) %}
+          {% set fat = states('sensor.picooc_body_fat') | float(0) %}
+          {% set water = states('sensor.picooc_body_water') | float(0) %}
+          {% set bone = states('sensor.picooc_bone_mass') | float(0) %}
+          {% if w > 0 and fat > 0 and water > 0 %}
+            {{ (100.0 - fat - water - (bone / w) * 100.0) | round(1) }}
+          {% else %}
+            0
+          {% endif %}
+
+      - name: "Picooc Visceral Fat"
+        unique_id: picooc_calc_visceral_fat
+        state_class: measurement
+        state: >
+          {% set w = states('sensor.picooc_raw_weight') | float(0) %}
+          {% set raw_r = states('sensor.picooc_raw_impedance') | int(0) %}
+          {% set r = ((raw_r / 10.0) + 0.5) | int * 10 %}
+          {% set h = states('input_number.picooc_height_cm') | float(175) %}
+          {% set a = states('input_number.picooc_age') | int(35) %}
+          {% if w > 0 and r > 0 %}
+            {% set bmi = w / ((h / 100.0) ** 2) %}
+            {% set raw = ((9400.0 * bmi + 31.0 * r + 1049.0 * a - 210772.0) / 1000.0) | int %}
+            {% set clamped = [65535, [0, raw] | max] | min %}
+            {{ [29, (clamped // 10)] | min + 1 }}
+          {% else %}
+            0
+          {% endif %}
+
+      - name: "Picooc BMR"
+        unique_id: picooc_calc_bmr
+        unit_of_measurement: "kcal"
+        state_class: measurement
+        state: >
+          {% set w = states('sensor.picooc_raw_weight') | float(0) %}
+          {% set fat = states('sensor.picooc_body_fat') | float(0) %}
+          {% set h = states('input_number.picooc_height_cm') | float(175) %}
+          {% set a = states('input_number.picooc_age') | int(35) %}
+          {% set s = states('input_number.picooc_sex') | int(1) %}
+          {% if w > 0 and fat > 0 %}
+            {% set ffm = w * (1.0 - fat / 100.0) %}
+            {% set fm = w * fat / 100.0 %}
+            {% set bmi = w / ((h / 100.0) ** 2) %}
+            {% if s == 1 %}
+              {% if a <= 30 %}{% set bmr1 = 14.4 * w + 3.13 * h + 113.0 %}
+              {% elif a <= 60 %}{% set bmr1 = 11.4 * w + 5.41 * h - 137.0 %}
+              {% else %}{% set bmr1 = 11.4 * w + 5.41 * h - 256.0 %}{% endif %}
+            {% else %}
+              {% if a <= 30 %}{% set bmr1 = 10.4 * w + 6.15 * h - 282.0 %}
+              {% elif a <= 60 %}{% set bmr1 = 8.18 * w + 5.02 * h - 11.6 %}
+              {% else %}{% set bmr1 = 8.52 * w + 4.21 * h + 10.7 %}{% endif %}
+            {% endif %}
+            {% if bmi <= 18.5 %}
+              {% set bmr2 = (0.08961 * ffm + 0.05662 * fm + 0.667) * 1000.0 / 4.184 %}
+            {% elif bmi <= 25.0 %}
+              {% set c = 4.513 if s == 1 else 3.634 %}
+              {% set bmr2 = (0.0455 * ffm + 0.0278 * fm - 0.01291 * a + c) * 1000.0 / 4.184 %}
+            {% elif bmi <= 30.0 %}
+              {% set c = 4.858 if s == 1 else 3.928 %}
+              {% set bmr2 = (0.03776 * ffm + 0.03013 * fm - 0.01196 * a + c) * 1000.0 / 4.184 %}
+            {% else %}
+              {% set c = 3.626 if s == 1 else 2.818 %}
+              {% set bmr2 = (0.05685 * ffm + 0.04022 * fm - 0.01402 * a + c) * 1000.0 / 4.184 %}
+            {% endif %}
+            {{ [((bmr1 + bmr2) * 0.5) | round(0) | int, (21.6 * ffm + 370.0) | round(0) | int] | max }}
+          {% else %}
+            0
+          {% endif %}
+
+      - name: "Picooc Ideal Weight"
+        unique_id: picooc_calc_ideal_weight
+        unit_of_measurement: "kg"
+        device_class: weight
+        state: >
+          {% set h = states('input_number.picooc_height_cm') | float(175) %}
+          {% set a = states('input_number.picooc_age') | int(35) %}
+          {% set s = states('input_number.picooc_sex') | int(1) %}
+          {% if a >= 61 %}
+            {{ ((0.59 * h - 44.3) if s == 1 else (0.51 * h - 30.4)) | round(1) }}
+          {% elif a >= 16 %}
+            {{ (((h - 152.4) * 1.01 + 48.9) if s == 1 else ((h - 152.4) * 0.956 + 45.4)) | round(1) }}
+          {% else %}
+            {{ (21.5 * ((h / 100.0) ** 2)) | round(1) }}
+          {% endif %}
+
+      - name: "Picooc Waist-to-Hip Ratio"
+        unique_id: picooc_manual_whr
+        state: >
+          {% set w = states('input_number.picooc_waist_cm') | float(0) %}
+          {% set h = states('input_number.picooc_hip_cm') | float(1) %}
+          {{ (w / h) | round(2) }}
+
+automation:
+  - alias: "Picooc Ambiguous Weigh-In Notification (Companion App)"
+    trigger:
+      - platform: mqtt
+        topic: "picooc/s3lite/unassigned"
+    action:
+      - service: notify.notify
+        data:
+          title: "New Scale Measurement"
+          message: "Recorded {{ trigger.payload_json.weight_kg }} kg / {{ trigger.payload_json.weight_lbs }} lb ({{ trigger.payload_json.impedance_ohm }} Ohm). Assign profile?"
+          data:
+            actions:
+              - action: "PICOOC_ASSIGN_ALEX"
+                title: "Assign to Alex"
+              - action: "PICOOC_ASSIGN_SECOND"
+                title: "Assign to Second User"
+              - action: "PICOOC_ASSIGN_GUEST"
+                title: "Guest / Ignore"
+
+  - alias: "Picooc Ambiguous Weigh-In Action Handler"
+    trigger:
+      - platform: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "PICOOC_ASSIGN_ALEX"
+      - platform: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "PICOOC_ASSIGN_SECOND"
+      - platform: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "PICOOC_ASSIGN_GUEST"
+    action:
+      - service: mqtt.publish
+        data:
+          topic: "picooc/s3lite/assign"
+          payload: >
+            {% if trigger.event.data.action == 'PICOOC_ASSIGN_ALEX' %}
+              {"user_id": "alex"}
+            {% elif trigger.event.data.action == 'PICOOC_ASSIGN_SECOND' %}
+              {"user_id": "second"}
+            {% else %}
+              {"user_id": "guest"}
+            {% endif %}
