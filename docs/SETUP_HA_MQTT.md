@@ -1,6 +1,6 @@
 # Setup Guide: Home Assistant, Mosquitto (Alongside Zigbee2MQTT) & Mobile Sync
 
-This guide explains how to connect a flashed **Picooc S3 Lite (`S3LiteScale`)** to an existing **Home Assistant + Mosquitto MQTT** installation, including setups running on a laptop or mini-PC alongside **Zigbee2MQTT (Z2M)**, as well as syncing metrics to **Android Health Connect / Google Fit** and **Apple Health**.
+This guide explains how to connect a flashed **Picooc S3 Lite (`LibreS3Lite`)** to an existing **Home Assistant + Mosquitto MQTT** installation, including setups running on a laptop or mini-PC alongside **Zigbee2MQTT (Z2M)**, as well as syncing metrics to **Android Health Connect / Google Fit** and **Apple Health**.
 
 ---
 
@@ -43,8 +43,8 @@ If Home Assistant and Mosquitto run on a laptop, closing the lid may put the hos
 ## 3. Configuring the Scale Over Wi-Fi
 
 1. Power on the freshly flashed scale (or hold the scale's reset button `0x5C` if reconfiguring).
-2. Connect from your phone or PC to the Wi-Fi network **`S3LiteScale-Setup`** and open **`http://192.168.4.1`**.
-3. Enter your home **Wi-Fi SSID** and **Password**.
+2. Connect from your phone or PC to the Wi-Fi network **`LibreS3Lite-Setup`** (password **`libres3lite`**), open **`http://192.168.4.1`**, and sign in with the default portal credentials **`admin`** / **`libres3lite`**.
+3. Enter your home **Wi-Fi SSID** and **Password**. Change the **Portal/OTA Password** if desired.
 4. Set a **Static IP** outside your router's DHCP pool (for example `192.168.1.180`, gateway `192.168.1.1`, subnet `255.255.255.0`) to enable ~1.2-second wake-to-sleep turnaround on `4 x AAA` batteries.
 5. Set **MQTT Host** to your host LAN IP (`192.168.1.50`), **MQTT Port** `1883`, the **MQTT User / Password** used by Mosquitto/Z2M, **MQTT Topic** `picooc/s3lite/measurement`, and **HA MQTT Discovery** `1`.
 6. Click **Save & Reboot**.
