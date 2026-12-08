@@ -9,14 +9,19 @@
 #include <ArduinoJson.h>
 #include <time.h>
 
-#define FW_VERSION "1.0.1"
+#define FW_VERSION "1.0.2"
 #define UART0_BAUD 9600
 #define UART1_BAUD 115200
 #define OFFLINE_TIMEOUT_MS 18000UL
 #define FAST_WIFI_TIMEOUT_MS 4000UL
 #define MAX_OFFLINE_RECORDS 64
 
-#define DBG(fmt, ...) Serial1.printf("[S3Lite] " fmt "\n", ##__VA_ARGS__)
+#define DEFAULT_AP_PASS "libres3lite"
+#define RECORD_MAGIC 0xA5
+#define DEST_MQTT    0x01
+#define DEST_HOOK    0x02
+
+#define DBG(fmt, ...) Serial1.printf("[LibreS3Lite] " fmt "\n", ##__VA_ARGS__)
 
 struct Config {
   char ssid[33]        = "";
@@ -38,6 +43,9 @@ struct Config {
 
   char webhookUrl[128] = "";
   char ntpServer[64]   = "pool.ntp.org";
+
+  char webUser[25]     = "admin";
+  char webPass[33]     = DEFAULT_AP_PASS;
 } cfg;
 
 struct __attribute__((packed)) OfflineRecord {
@@ -45,7 +53,10 @@ struct __attribute__((packed)) OfflineRecord {
   uint16_t weightRaw;
   uint16_t impRaw;
   uint8_t  rtsS;
-  uint8_t  reserved[3];
+  uint8_t  pendingMask;
+  uint16_t seq;
+  uint8_t  magic;
+  uint8_t  crc8;
 };
 
 WiFiClient wifiClient;
@@ -53,26 +64,52 @@ PubSubClient mqtt(wifiClient);
 ESP8266WebServer server(80);
 ESP8266HTTPUpdateServer httpUpdater;
 
+bool fsMounted             = false;
 bool apConfigMode          = false;
 bool sessionHasMeasurement = false;
 bool sessionUploadDone     = false;
 bool sessionSavedOffline   = false;
+bool sessionPersistFailed  = false;
 bool wifiResetRequested    = false;
 bool discoveryPublished    = false;
 bool fallbackScanTried     = false;
 
+uint16_t nextRecordSeq     = 1;
 uint32_t bootMs            = 0;
 uint32_t measReceivedMs    = 0;
 uint32_t lastUploadTryMs   = 0;
-OfflineRecord currentMeas  = {0, 0, 0, 0, {0, 0, 0}};
+OfflineRecord currentMeas  = {0, 0, 0, 0, 0, 0, 0, 0};
 
-// ===================== CHECKSUM & UART0 FRAMING =====================
+void pollUart0();
+
+// ===================== CHECKSUMS & UART0 FRAMING =====================
 uint8_t calcChecksum(const uint8_t* buf, size_t lenWithoutChk) {
   uint8_t sum = 0;
   for (size_t i = 0; i < lenWithoutChk; i++) {
     sum += buf[i];
   }
   return (uint8_t)(~sum);
+}
+
+uint8_t calcCrc8(const uint8_t* data, size_t len) {
+  uint8_t crc = 0xFF;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (uint8_t b = 0; b < 8; b++) {
+      crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+    }
+  }
+  return crc;
+}
+
+void sealRecord(OfflineRecord& rec) {
+  rec.magic = RECORD_MAGIC;
+  rec.crc8 = calcCrc8((const uint8_t*)&rec, sizeof(OfflineRecord) - 1);
+}
+
+bool isValidRecord(const OfflineRecord& rec) {
+  if (rec.magic != RECORD_MAGIC) return false;
+  return rec.crc8 == calcCrc8((const uint8_t*)&rec, sizeof(OfflineRecord) - 1);
 }
 
 void sendUartPacket(const uint8_t* payload, uint8_t payloadLen) {
@@ -97,7 +134,7 @@ void sendCmdAckByte(uint8_t cmd, uint8_t val) {
   sendUartPacket(p, 2);
 }
 
-// ===================== LITTLEFS CONFIG & OFFLINE QUEUE =====================
+// ===================== HELPERS & LITTLEFS =====================
 bool hasValidBssid(const uint8_t* b) {
   for (int i = 0; i < 6; i++) {
     if (b[i] != 0) return true;
@@ -105,11 +142,32 @@ bool hasValidBssid(const uint8_t* b) {
   return false;
 }
 
-void loadConfig() {
-  if (!LittleFS.begin()) {
-    LittleFS.format();
-    LittleFS.begin();
+uint8_t configuredDestinationsMask() {
+  uint8_t mask = 0;
+  if (strlen(cfg.mqttHost) > 0) mask |= DEST_MQTT;
+  if (strlen(cfg.webhookUrl) > 0) mask |= DEST_HOOK;
+  return mask;
+}
+
+bool mountLittleFsSafe() {
+  LittleFSConfig lfsCfg;
+  lfsCfg.setAutoFormat(false);
+  LittleFS.setConfig(lfsCfg);
+  for (int i = 0; i < 3; i++) {
+    if (LittleFS.begin()) {
+      fsMounted = true;
+      return true;
+    }
+    delay(50);
   }
+  fsMounted = false;
+  DBG("LittleFS mount failed (unformatted or I/O error)");
+  return false;
+}
+
+void loadConfig() {
+  if (!mountLittleFsSafe()) return;
+
   File f = LittleFS.open("/config.json", "r");
   if (!f) return;
 
@@ -137,13 +195,17 @@ void loadConfig() {
 
     strlcpy(cfg.webhookUrl, doc["webhookUrl"] | "", sizeof(cfg.webhookUrl));
     strlcpy(cfg.ntpServer, doc["ntpServer"] | "pool.ntp.org", sizeof(cfg.ntpServer));
+    strlcpy(cfg.webUser, doc["webUser"] | "admin", sizeof(cfg.webUser));
+    strlcpy(cfg.webPass, doc["webPass"] | DEFAULT_AP_PASS, sizeof(cfg.webPass));
   }
   f.close();
 }
 
-void saveConfig() {
-  File f = LittleFS.open("/config.json", "w");
-  if (!f) return;
+bool saveConfig() {
+  if (!fsMounted) return false;
+  File f = LittleFS.open("/config.tmp", "w");
+  if (!f) return false;
+
   JsonDocument doc;
   doc["ssid"] = cfg.ssid;
   doc["pass"] = cfg.pass;
@@ -165,11 +227,21 @@ void saveConfig() {
 
   doc["webhookUrl"] = cfg.webhookUrl;
   doc["ntpServer"] = cfg.ntpServer;
-  serializeJson(doc, f);
+  doc["webUser"] = cfg.webUser;
+  doc["webPass"] = cfg.webPass;
+
+  size_t written = serializeJson(doc, f);
+  f.flush();
   f.close();
+  if (written == 0) {
+    LittleFS.remove("/config.tmp");
+    return false;
+  }
+  return LittleFS.rename("/config.tmp", "/config.json");
 }
 
 size_t getOfflineCount() {
+  if (!fsMounted) return 0;
   File f = LittleFS.open("/queue.bin", "r");
   if (!f) return 0;
   size_t sz = f.size();
@@ -177,20 +249,57 @@ size_t getOfflineCount() {
   return sz / sizeof(OfflineRecord);
 }
 
-void pushOfflineRecord(const OfflineRecord& rec) {
-  if (getOfflineCount() >= MAX_OFFLINE_RECORDS) {
-    DBG("Offline queue full, skipping");
-    return;
+bool pushOfflineRecord(OfflineRecord rec) {
+  if (!fsMounted) {
+    DBG("Cannot push offline record: FS not mounted");
+    return false;
   }
+  if (rec.pendingMask == 0) {
+    rec.pendingMask = configuredDestinationsMask();
+    if (rec.pendingMask == 0) rec.pendingMask = DEST_MQTT;
+  }
+  if (getOfflineCount() >= MAX_OFFLINE_RECORDS) {
+    DBG("Offline queue full, cannot save record");
+    return false;
+  }
+
+  rec.seq = nextRecordSeq++;
+  sealRecord(rec);
+
   File f = LittleFS.open("/queue.bin", "a");
-  if (!f) return;
-  f.write((const uint8_t*)&rec, sizeof(OfflineRecord));
+  if (!f) {
+    DBG("Failed to open /queue.bin for append");
+    return false;
+  }
+  size_t written = f.write((const uint8_t*)&rec, sizeof(OfflineRecord));
+  f.flush();
   f.close();
-  DBG("Saved offline record: weightRaw=%u impRaw=%u", rec.weightRaw, rec.impRaw);
+  if (written != sizeof(OfflineRecord)) {
+    DBG("Short write to /queue.bin (%u/%u)", (unsigned)written, (unsigned)sizeof(OfflineRecord));
+    return false;
+  }
+  DBG("Saved offline record seq=%u weightRaw=%u impRaw=%u mask=0x%02x",
+      rec.seq, rec.weightRaw, rec.impRaw, rec.pendingMask);
+  return true;
 }
 
-void clearOfflineQueue() {
-  LittleFS.remove("/queue.bin");
+bool writeQueueAtomically(const OfflineRecord* recs, size_t count) {
+  if (!fsMounted) return false;
+  if (count == 0) {
+    LittleFS.remove("/queue.bin");
+    return true;
+  }
+  File f = LittleFS.open("/queue.tmp", "w");
+  if (!f) return false;
+  size_t expected = count * sizeof(OfflineRecord);
+  size_t written = f.write((const uint8_t*)recs, expected);
+  f.flush();
+  f.close();
+  if (written != expected) {
+    LittleFS.remove("/queue.tmp");
+    return false;
+  }
+  return LittleFS.rename("/queue.tmp", "/queue.bin");
 }
 
 // ===================== SOFTAP CONFIG & WEB OTA PORTAL =====================
@@ -203,24 +312,40 @@ String htmlEscape(const char* s) {
   return out;
 }
 
+bool ensureWebAuth() {
+  if (strlen(cfg.webPass) > 0 && !server.authenticate(cfg.webUser, cfg.webPass)) {
+    server.requestAuthentication();
+    return false;
+  }
+  return true;
+}
+
 void startConfigPortal() {
   if (apConfigMode) return;
   apConfigMode = true;
   WiFi.disconnect(true);
   WiFi.mode(WIFI_AP);
-  WiFi.softAP("S3LiteScale-Setup");
-  DBG("SoftAP started: S3LiteScale-Setup (192.168.4.1)");
+  WiFi.softAP("LibreS3Lite-Setup", DEFAULT_AP_PASS);
+  DBG("SoftAP started: LibreS3Lite-Setup (192.168.4.1)");
 
   server.on("/", HTTP_GET, []() {
+    if (!ensureWebAuth()) return;
+    String fsBanner = fsMounted
+      ? "<p>Offline queue records: " + String(getOfflineCount()) + "</p>"
+      : "<p style='color:#b00'><b>Warning:</b> LittleFS is unformatted or failed to mount. Saving settings will initialize storage.</p>";
+    String passHint = (strlen(cfg.pass) > 0) ? "(saved, leave blank to keep)" : "(not set)";
+    String mpassHint = (strlen(cfg.mqttPass) > 0) ? "(saved, leave blank to keep)" : "(not set)";
+    String wpassHint = "(saved, leave blank to keep)";
+
     String h = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
                "<style>body{font-family:sans-serif;max-width:480px;margin:20px auto;padding:0 12px}"
                "input{width:100%;padding:6px;margin:4px 0 12px;box-sizing:border-box}"
+               "input[type=checkbox]{width:auto;margin-right:6px}"
                "button{padding:10px 16px;font-size:15px}</style></head><body>"
-               "<h2>S3LiteScale Setup (v" FW_VERSION ")</h2>"
-               "<p>Offline queue records: " + String(getOfflineCount()) + "</p>"
+               "<h2>LibreS3Lite Setup (v" FW_VERSION ")</h2>" + fsBanner +
                "<form method='POST' action='/save'>"
                "Wi-Fi SSID:<input name='ssid' value='" + htmlEscape(cfg.ssid) + "'>"
-               "Wi-Fi Password:<input name='pass' type='password' value='" + htmlEscape(cfg.pass) + "'>"
+               "Wi-Fi Password:<input name='pass' type='password' placeholder='" + passHint + "'>"
                "Static IP (leave blank for DHCP):<input name='ip' value='" + htmlEscape(cfg.staticIp) + "'>"
                "Gateway:<input name='gw' value='" + htmlEscape(cfg.gateway) + "'>"
                "Subnet Mask:<input name='sn' value='" + htmlEscape(cfg.subnet) + "'>"
@@ -228,20 +353,34 @@ void startConfigPortal() {
                "MQTT Host (leave blank to disable):<input name='mhost' value='" + htmlEscape(cfg.mqttHost) + "'>"
                "MQTT Port:<input name='mport' value='" + String(cfg.mqttPort) + "'>"
                "MQTT User:<input name='muser' value='" + htmlEscape(cfg.mqttUser) + "'>"
-               "MQTT Password:<input name='mpass' type='password' value='" + htmlEscape(cfg.mqttPass) + "'>"
+               "MQTT Password:<input name='mpass' type='password' placeholder='" + mpassHint + "'>"
+               "<label><input type='checkbox' name='clear_mpass' value='1'>Clear MQTT password</label><br><br>"
                "MQTT Topic:<input name='mtopic' value='" + htmlEscape(cfg.mqttTopic) + "'>"
                "HA MQTT Discovery (1=yes, 0=no):<input name='hadisc' value='" + String(cfg.haDiscovery ? 1 : 0) + "'>"
                "HA Discovery Units (0=Metric kg, 1=Imperial lb):<input name='imp' value='" + String(cfg.useImperial ? 1 : 0) + "'>"
-               "HTTP Webhook URL (optional):<input name='wh' value='" + htmlEscape(cfg.webhookUrl) + "'>"
+               "HTTP Webhook URL (http:// only, optional):<input name='wh' value='" + htmlEscape(cfg.webhookUrl) + "'>"
                "NTP Server:<input name='ntp' value='" + htmlEscape(cfg.ntpServer) + "'>"
+               "Portal/OTA Username:<input name='wuser' value='" + htmlEscape(cfg.webUser) + "'>"
+               "Portal/OTA Password:<input name='wpass' type='password' placeholder='" + wpassHint + "'>"
                "<button type='submit'>Save &amp; Reboot</button></form>"
-               "<p><a href='/update'>Firmware OTA Update</a></p></body></html>";
+               "<p><a href='/update'>Firmware OTA Update</a></p>"
+               "<form method='POST' action='/format' onsubmit='return confirm(\"Format LittleFS and erase config + queue?\")'>"
+               "<button type='submit'>Format LittleFS</button></form></body></html>";
     server.send(200, "text/html", h);
   });
 
   server.on("/save", HTTP_POST, []() {
+    if (!ensureWebAuth()) return;
+    if (!fsMounted) {
+      DBG("Formatting uninitialized LittleFS on explicit /save");
+      LittleFS.format();
+      fsMounted = LittleFS.begin();
+    }
+
     if (server.hasArg("ssid")) strlcpy(cfg.ssid, server.arg("ssid").c_str(), sizeof(cfg.ssid));
-    if (server.hasArg("pass")) strlcpy(cfg.pass, server.arg("pass").c_str(), sizeof(cfg.pass));
+    if (server.hasArg("pass") && server.arg("pass").length() > 0) {
+      strlcpy(cfg.pass, server.arg("pass").c_str(), sizeof(cfg.pass));
+    }
     if (server.hasArg("ip"))   strlcpy(cfg.staticIp, server.arg("ip").c_str(), sizeof(cfg.staticIp));
     if (server.hasArg("gw"))   strlcpy(cfg.gateway, server.arg("gw").c_str(), sizeof(cfg.gateway));
     if (server.hasArg("sn"))   strlcpy(cfg.subnet, server.arg("sn").c_str(), sizeof(cfg.subnet));
@@ -249,24 +388,45 @@ void startConfigPortal() {
     if (server.hasArg("mhost"))  strlcpy(cfg.mqttHost, server.arg("mhost").c_str(), sizeof(cfg.mqttHost));
     if (server.hasArg("mport"))  cfg.mqttPort = (uint16_t)server.arg("mport").toInt();
     if (server.hasArg("muser"))  strlcpy(cfg.mqttUser, server.arg("muser").c_str(), sizeof(cfg.mqttUser));
-    if (server.hasArg("mpass"))  strlcpy(cfg.mqttPass, server.arg("mpass").c_str(), sizeof(cfg.mqttPass));
+    if (server.hasArg("clear_mpass")) {
+      cfg.mqttPass[0] = '\0';
+    } else if (server.hasArg("mpass") && server.arg("mpass").length() > 0) {
+      strlcpy(cfg.mqttPass, server.arg("mpass").c_str(), sizeof(cfg.mqttPass));
+    }
     if (server.hasArg("mtopic")) strlcpy(cfg.mqttTopic, server.arg("mtopic").c_str(), sizeof(cfg.mqttTopic));
     if (server.hasArg("hadisc")) cfg.haDiscovery = (server.arg("hadisc").toInt() != 0);
     if (server.hasArg("imp"))    cfg.useImperial = (server.arg("imp").toInt() != 0);
     if (server.hasArg("wh"))     strlcpy(cfg.webhookUrl, server.arg("wh").c_str(), sizeof(cfg.webhookUrl));
     if (server.hasArg("ntp"))    strlcpy(cfg.ntpServer, server.arg("ntp").c_str(), sizeof(cfg.ntpServer));
+    if (server.hasArg("wuser") && server.arg("wuser").length() > 0) {
+      strlcpy(cfg.webUser, server.arg("wuser").c_str(), sizeof(cfg.webUser));
+    }
+    if (server.hasArg("wpass") && server.arg("wpass").length() > 0) {
+      strlcpy(cfg.webPass, server.arg("wpass").c_str(), sizeof(cfg.webPass));
+    }
 
-    // Clear cached channel/BSSID so next boot associates cleanly to new settings
     cfg.channel = 0;
     memset(cfg.bssid, 0, 6);
-    saveConfig();
+    if (!saveConfig()) {
+      server.send(500, "text/plain", "Failed to save config to LittleFS");
+      return;
+    }
 
     server.send(200, "text/plain", "Saved! Rebooting...");
     delay(500);
     ESP.restart();
   });
 
-  httpUpdater.setup(&server, "/update");
+  server.on("/format", HTTP_POST, []() {
+    if (!ensureWebAuth()) return;
+    LittleFS.format();
+    fsMounted = LittleFS.begin();
+    server.send(200, "text/plain", "LittleFS formatted. Rebooting...");
+    delay(500);
+    ESP.restart();
+  });
+
+  httpUpdater.setup(&server, "/update", cfg.webUser, cfg.webPass);
   server.begin();
 }
 
@@ -283,6 +443,7 @@ String buildMeasurementJson(const OfflineRecord& rec, bool isOffline) {
   doc["meas_utc"]      = rec.utc;
   doc["rts_s"]         = rec.rtsS;
   doc["offline"]       = isOffline;
+  doc["seq"]           = rec.seq;
   doc["rssi"]          = WiFi.RSSI();
   doc["mac"]           = WiFi.macAddress();
   doc["fw"]            = FW_VERSION;
@@ -312,7 +473,7 @@ void publishHaDiscoveryIfNeeded() {
     JsonArray ids = dev["identifiers"].to<JsonArray>();
     ids.add("s3lite_" + chipHex);
     dev["name"] = "Picooc S3 Lite";
-    dev["manufacturer"] = "Picooc / S3LiteScale";
+    dev["manufacturer"] = "Picooc / LibreS3Lite";
     dev["model"] = "S3 Lite (ESP8266EX)";
     dev["sw_version"] = FW_VERSION;
 
@@ -332,8 +493,10 @@ void publishHaDiscoveryIfNeeded() {
   discoveryPublished = true;
 }
 
-bool sendViaMqtt(const OfflineRecord& rec, bool isOffline) {
+bool ensureMqttConnected() {
   if (strlen(cfg.mqttHost) == 0) return false;
+  if (mqtt.connected()) return true;
+
   mqtt.setServer(cfg.mqttHost, cfg.mqttPort);
   mqtt.setBufferSize(768);
   String clientId = "s3lite-" + String(ESP.getChipId(), HEX);
@@ -341,18 +504,26 @@ bool sendViaMqtt(const OfflineRecord& rec, bool isOffline) {
   bool ok = (strlen(cfg.mqttUser) > 0)
     ? mqtt.connect(clientId.c_str(), cfg.mqttUser, cfg.mqttPass)
     : mqtt.connect(clientId.c_str());
-  if (!ok) return false;
+  if (ok) {
+    publishHaDiscoveryIfNeeded();
+  }
+  return ok;
+}
 
-  publishHaDiscoveryIfNeeded();
+bool publishMqttRecord(const OfflineRecord& rec, bool isOffline) {
+  if (!ensureMqttConnected()) return false;
   String json = buildMeasurementJson(rec, isOffline);
   bool pubOk = mqtt.publish(cfg.mqttTopic, json.c_str(), false);
   mqtt.loop();
-  mqtt.disconnect();
   return pubOk;
 }
 
 bool sendViaWebhook(const OfflineRecord& rec, bool isOffline) {
   if (strlen(cfg.webhookUrl) == 0) return false;
+  if (strncmp(cfg.webhookUrl, "http://", 7) != 0) {
+    DBG("Webhook skipped: only plain http:// URLs are supported");
+    return false;
+  }
   WiFiClient client;
   HTTPClient http;
   if (!http.begin(client, cfg.webhookUrl)) return false;
@@ -364,29 +535,97 @@ bool sendViaWebhook(const OfflineRecord& rec, bool isOffline) {
   return (code >= 200 && code < 300);
 }
 
-bool dispatchRecord(const OfflineRecord& rec, bool isOffline) {
-  bool anyConfigured = (strlen(cfg.mqttHost) > 0) || (strlen(cfg.webhookUrl) > 0);
-  if (!anyConfigured) return false;
-  bool okMqtt = sendViaMqtt(rec, isOffline);
-  bool okHook = sendViaWebhook(rec, isOffline);
-  return okMqtt || okHook;
+bool dispatchRecordPartial(OfflineRecord& rec, bool isOffline, bool keepMqttOpen = false) {
+  uint8_t cfgMask = configuredDestinationsMask();
+  if (cfgMask == 0) return false;
+  rec.pendingMask &= cfgMask;
+  if (rec.pendingMask == 0) return true;
+
+  if (rec.pendingMask & DEST_MQTT) {
+    if (publishMqttRecord(rec, isOffline)) {
+      rec.pendingMask &= (uint8_t)(~DEST_MQTT);
+    }
+    if (!keepMqttOpen && mqtt.connected()) {
+      mqtt.disconnect();
+    }
+  }
+
+  if (rec.pendingMask & DEST_HOOK) {
+    if (sendViaWebhook(rec, isOffline)) {
+      rec.pendingMask &= (uint8_t)(~DEST_HOOK);
+    }
+  }
+
+  return rec.pendingMask == 0;
 }
 
 bool flushOfflineQueue() {
-  File f = LittleFS.open("/queue.bin", "r");
-  if (!f) return true;
+  if (!fsMounted || !LittleFS.exists("/queue.bin")) return true;
 
-  OfflineRecord rec;
-  while (f.read((uint8_t*)&rec, sizeof(OfflineRecord)) == sizeof(OfflineRecord)) {
-    if (!dispatchRecord(rec, true)) {
-      f.close();
-      return false;
+  File f = LittleFS.open("/queue.bin", "r");
+  if (!f) return false;
+
+  static OfflineRecord recs[MAX_OFFLINE_RECORDS];
+  size_t count = 0;
+  size_t corruptCount = 0;
+  size_t fileSize = f.size();
+
+  while (count < MAX_OFFLINE_RECORDS &&
+         f.read((uint8_t*)&recs[count], sizeof(OfflineRecord)) == sizeof(OfflineRecord)) {
+    if (isValidRecord(recs[count])) {
+      count++;
+    } else {
+      corruptCount++;
     }
   }
+  size_t trailing = fileSize % sizeof(OfflineRecord);
   f.close();
-  clearOfflineQueue();
-  DBG("Flushed offline queue");
-  return true;
+
+  if (corruptCount > 0 || trailing > 0) {
+    DBG("Queue cleanup: %u corrupt records, %u trailing bytes", (unsigned)corruptCount, (unsigned)trailing);
+  }
+
+  if (count == 0) {
+    LittleFS.remove("/queue.bin");
+    return true;
+  }
+
+  bool modified = (corruptCount > 0 || trailing > 0);
+  size_t firstUnsent = 0;
+
+  for (size_t i = 0; i < count; i++) {
+    pollUart0();
+    uint8_t beforeMask = recs[i].pendingMask;
+    bool done = dispatchRecordPartial(recs[i], true, true);
+    if (recs[i].pendingMask != beforeMask) {
+      sealRecord(recs[i]);
+      modified = true;
+    }
+    if (!done) {
+      break;
+    }
+    firstUnsent = i + 1;
+  }
+
+  if (mqtt.connected()) {
+    mqtt.disconnect();
+  }
+
+  if (firstUnsent >= count) {
+    LittleFS.remove("/queue.bin");
+    DBG("Flushed offline queue (%u records)", (unsigned)count);
+    return true;
+  }
+
+  if (modified || firstUnsent > 0) {
+    size_t remaining = count - firstUnsent;
+    if (!writeQueueAtomically(&recs[firstUnsent], remaining)) {
+      DBG("Failed to compact /queue.bin after partial flush");
+    } else {
+      DBG("Partial queue flush: %u sent, %u remaining", (unsigned)firstUnsent, (unsigned)remaining);
+    }
+  }
+  return false;
 }
 
 // ===================== UART0 COMMAND HANDLER =====================
@@ -402,9 +641,14 @@ void handleUartPacket(const uint8_t* pkt, uint8_t len) {
         currentMeas.weightRaw = ((uint16_t)pkt[7] << 8) | pkt[8];
         currentMeas.impRaw    = ((uint16_t)pkt[9] << 8) | pkt[10];
         currentMeas.rtsS      = pkt[11];
+        currentMeas.pendingMask = configuredDestinationsMask();
+        currentMeas.seq       = nextRecordSeq++;
+        sealRecord(currentMeas);
+
         sessionHasMeasurement = true;
         sessionUploadDone = false;
         sessionSavedOffline = false;
+        sessionPersistFailed = false;
         measReceivedMs = millis();
         DBG("RX 0x54: weightRaw=%u impRaw=%u utc=0x%08x", currentMeas.weightRaw, currentMeas.impRaw, currentMeas.utc);
       }
@@ -437,9 +681,9 @@ void handleUartPacket(const uint8_t* pkt, uint8_t len) {
       if (wifiResetRequested || apConfigMode) {
         status = 8;
       } else if (sessionUploadDone) {
-        status = 6; // Verified in live stock capture: 6 = Upload OK
+        status = 6; // Upload OK
       } else if (sessionSavedOffline) {
-        status = 7; // Verified in stock firmware: 7 = Saved offline after timeout
+        status = 7; // Saved offline after timeout
       } else if (WiFi.status() == WL_CONNECTED) {
         status = sessionHasMeasurement ? 4 : 3;
       }
@@ -451,6 +695,7 @@ void handleUartPacket(const uint8_t* pkt, uint8_t len) {
       sessionHasMeasurement = false;
       sessionUploadDone = false;
       sessionSavedOffline = false;
+      sessionPersistFailed = false;
       wifiResetRequested = false;
       sendCmdAckByte(0x5B, 0x01);
       break;
@@ -469,16 +714,18 @@ void handleUartPacket(const uint8_t* pkt, uint8_t len) {
     }
 
     case 0x5E: { // Save 12-byte offline record from MCU
+      bool ok = false;
       if (len >= 15) {
-        OfflineRecord rec = {0, 0, 0, 0, {0, 0, 0}};
+        OfflineRecord rec = {0, 0, 0, 0, 0, 0, 0, 0};
         rec.utc = ((uint32_t)pkt[3] << 24) | ((uint32_t)pkt[4] << 16) |
                   ((uint32_t)pkt[5] << 8)  | (uint32_t)pkt[6];
         rec.weightRaw = ((uint16_t)pkt[7] << 8) | pkt[8];
         rec.impRaw    = ((uint16_t)pkt[9] << 8) | pkt[10];
         rec.rtsS      = pkt[11];
-        pushOfflineRecord(rec);
+        rec.pendingMask = configuredDestinationsMask();
+        ok = pushOfflineRecord(rec);
       }
-      sendCmdAckByte(0x5E, 0x01);
+      sendCmdAckByte(0x5E, ok ? 0x01 : 0x00);
       break;
     }
 
@@ -564,7 +811,7 @@ void setup() {
   bootMs = millis();
   Serial.begin(UART0_BAUD);
   Serial1.begin(UART1_BAUD);
-  DBG("Boot S3LiteScale v%s", FW_VERSION);
+  DBG("Boot LibreS3Lite v%s", FW_VERSION);
 
   loadConfig();
   if (strlen(cfg.ssid) == 0) {
@@ -593,15 +840,20 @@ void loop() {
     if (WiFi.status() == WL_CONNECTED && (millis() - lastUploadTryMs >= 400)) {
       lastUploadTryMs = millis();
       cacheWifiChannelIfChanged();
-      flushOfflineQueue();
-      if (dispatchRecord(currentMeas, false)) {
-        sessionUploadDone = true;
-        DBG("Upload OK in %lu ms -> status=6", millis() - bootMs);
+      if (flushOfflineQueue()) {
+        if (dispatchRecordPartial(currentMeas, false, false)) {
+          sessionUploadDone = true;
+          DBG("Upload OK in %lu ms -> status=6", millis() - bootMs);
+        }
       }
-    } else if (millis() - measReceivedMs > OFFLINE_TIMEOUT_MS) {
-      pushOfflineRecord(currentMeas);
-      sessionSavedOffline = true;
-      DBG("Upload timeout -> saved offline, status=7");
+    } else if (!sessionPersistFailed && (millis() - measReceivedMs > OFFLINE_TIMEOUT_MS)) {
+      if (pushOfflineRecord(currentMeas)) {
+        sessionSavedOffline = true;
+        DBG("Upload timeout -> saved offline, status=7");
+      } else {
+        sessionPersistFailed = true;
+        DBG("Upload timeout and offline save failed");
+      }
     }
   }
 }
