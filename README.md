@@ -47,11 +47,11 @@ esptool.py --port /dev/ttyUSB0 --baud 230400 write_flash -fm dout 0x00000 scale_
 
 ## Features & Integrations
 
-The firmware and companion scripts support **MQTT with Home Assistant Auto-Discovery**, a generic **JSON HTTP POST Webhook** (Node-RED, openHAB, Domoticz, InfluxDB, Grafana), and both **Metric (`kg`, `cm`)** and **Imperial (`lb`, `ft-in`)** units.
+The firmware and companion scripts support **MQTT with Home Assistant Auto-Discovery**, a generic **JSON HTTP POST Webhook** (`http://`, Node-RED, openHAB, Domoticz, InfluxDB, Grafana), and both **Metric (`kg`, `cm`)** and **Imperial (`lb`, `ft-in`)** units.
 
-Body composition analytics (BMI, body fat %, total muscle %, skeletal muscle %, total body water %, bone mass, protein %, visceral fat index, BMR, metabolic age, ideal weight, and healthy zone grading) run locally via `scripts/picooc_bia.py`, `scripts/mqtt_bia_bridge.py`, or pure Home Assistant templates in `examples/home_assistant_package.yaml`. Household multi-user matching uses `±3.0 kg` / `±1.5 kg` and `±20-50 Ohm` disambiguation paired with two-way **Home Assistant Companion App Actionable Notifications** (`picooc/s3lite/assign`).
+Body composition analytics (BMI, body fat %, total muscle %, skeletal muscle %, total body water %, bone mass, protein %, visceral fat index, BMR, metabolic age, ideal weight, and healthy zone grading) run locally via `scripts/picooc_bia.py`, `scripts/mqtt_bia_bridge.py`, or pure Home Assistant templates in `examples/home_assistant_package.yaml`. Household multi-user matching uses `±3.0 kg` / `±1.5 kg` and `±20-50 Ohm` disambiguation (plus a configurable `±150 Ohm` sanity check) paired with two-way **Home Assistant Companion App Actionable Notifications** (`picooc/s3lite/assign`). Weight-only readings without BIA (`raw_imp == 0`) are reported without synthetic body composition guesses.
 
-Mobile health sync works cloud-free on Android via **MQTT -> `openScale sync` -> Android Health Connect -> Google Fit** (plus `Wger` and `InfluxDB` inside `openScale sync`), and on iOS via **Apple Shortcuts** reading from Home Assistant. Holding the scale's factory reset button (`cmd 0x5C`) or booting with empty Wi-Fi settings opens an English SoftAP setup portal (`LibreS3Lite-Setup` at `192.168.4.1`) with unit selection and browser-based OTA firmware updates (`/update`). When Wi-Fi is unreachable, up to 64 measurements buffer in `LittleFS`.
+Mobile health sync works cloud-free on Android via **MQTT -> `openScale sync` -> Android Health Connect -> Google Fit** (plus `Wger` and `InfluxDB` inside `openScale sync`), and on iOS via **Apple Shortcuts** reading from Home Assistant. Holding the scale's factory reset button (`cmd 0x5C`) or booting with empty Wi-Fi settings opens a WPA2-protected SoftAP setup portal (`LibreS3Lite-Setup` at `192.168.4.1`, Wi-Fi password `libres3lite`, default portal login `admin` / `libres3lite`) with unit selection and authenticated browser-based OTA firmware updates (`/update`). When Wi-Fi is unreachable, up to 64 CRC-protected measurements buffer in `LittleFS` with independent MQTT and Webhook delivery tracking.
 
 ---
 
@@ -59,7 +59,7 @@ Mobile health sync works cloud-free on Android via **MQTT -> `openScale sync` ->
 
 | File | Contents |
 |---|---|
-| [`src/main.cpp`](src/main.cpp) | Production `ESP8266EX` firmware (`9600` UART0, fast Wi-Fi, `LittleFS` queue, MQTT Discovery, Webhook, SoftAP & OTA) |
+| [`src/main.cpp`](src/main.cpp) | Production `ESP8266EX` firmware (`9600` UART0, fast Wi-Fi, CRC-checked `LittleFS` queue, MQTT Discovery, Webhook, SoftAP & OTA) |
 | [`platformio.ini`](platformio.ini) | PlatformIO build configuration (`esp12e`, `dout` flash mode, `littlefs`) |
 | [`scripts/picooc_bia.py`](scripts/picooc_bia.py) | Standalone Python 3 BIA calculator (`kg/cm` and `lbs/ft-in`, healthy zone grading) |
 | [`scripts/mqtt_bia_bridge.py`](scripts/mqtt_bia_bridge.py) | Multi-user MQTT BIA service with HA Discovery, `openScale sync`, and manual assignment (`picooc/s3lite/assign`) |
