@@ -1,6 +1,6 @@
 # Picooc S3 Lite: Body Composition (BIA) Equations & Reference Stack
 
-This document specifies the body composition calculation pipeline used by `S3LiteScale` (`scripts/picooc_bia.py`, `scripts/mqtt_bia_bridge.py`, and `examples/home_assistant_package.yaml`) for the European/White profile branch. Because the Picooc S3 Lite hardware transmits **only raw weight (`0.1 kg`) and raw foot-to-foot 50 kHz impedance (`1 Ohm`)** over `UART0`, these equations allow a local server or Home Assistant instance to compute all 10 body composition metrics completely offline.
+This document specifies the body composition calculation pipeline used by `LibreS3Lite` (`scripts/picooc_bia.py`, `scripts/mqtt_bia_bridge.py`, and `examples/home_assistant_package.yaml`) for the European/White profile branch. Because the Picooc S3 Lite hardware transmits **only raw weight (`0.1 kg`) and raw foot-to-foot 50 kHz impedance (`1 Ohm`)** over `UART0`, these equations allow a local server or Home Assistant instance to compute all 10 body composition metrics completely offline.
 
 ---
 
@@ -12,14 +12,14 @@ This document specifies the body composition calculation pipeline used by `S3Lit
 | `age` | Age in years | Integer years (`>= 16` for adult water, `>= 18` for skeletal muscle) |
 | `height_cm` | Height in **cm** | Imperial `ft-in` inputs (such as `5'9"`) convert via `1 in = 2.54 cm` |
 | `weight_kg` | Weight in **kg** | Raw scale value `Weight / 10.0` (`1 kg = 2.20462262 lb`) |
-| `raw_imp` | Raw impedance in **Ohm** | Raw scale value `IMP` (50 kHz foot-to-foot) |
+| `raw_imp` | Raw impedance in **Ohm** | Raw scale value `IMP` (50 kHz foot-to-foot, `0` indicates weight-only without BIA) |
 
 ### 1.1 Impedance Smoothing
 For a standalone measurement, raw impedance $R_{\text{raw}}$ (in $\Omega$) is rounded to the nearest $10\ \Omega$:
 
 $$R = \left\lfloor \frac{R_{\text{raw}}}{10.0} + 0.5 \right\rfloor \times 10$$
 
-If a prior valid measurement for the same user exists within **10 minutes** with $|\Delta W| \le 1.0\text{ kg}$ and $|\Delta R_{\text{raw}}| < 10\ \Omega$, reusing the previous smoothed impedance reduces noise across back-to-back weigh-ins.
+If a prior valid measurement for the same user exists within **10 minutes** with $|\Delta W| \le 1.0\text{ kg}$ and $|\Delta R_{\text{raw}}| < 10\ \Omega$, reusing the previous smoothed impedance reduces noise across back-to-back weigh-ins. When `raw_imp <= 0`, `analyze()` computes weight, BMI, and ideal weight while returning `None` for all BIA-dependent metrics.
 
 ### 1.2 Anchor Weight
 A per-user `anchor_weight` (integer kg) stabilizes day-to-day body fat readings. If $\text{round}(W \times 10)$ falls inside $[(\text{anchorWeight} - 1) \times 10, (\text{anchorWeight} + 2) \times 10)$, the persisted `anchor_weight` is kept. Otherwise, `anchor_weight = (int)weight_kg`.
@@ -155,7 +155,7 @@ A 100-point composite BodyScore sums five weighted subscores: **Weight (`29` pts
 
 Tested on two real weigh-ins (`sex = 1` Male, `height = 175 cm`, `age = 42`, `smoothed_imp = 520 Ohm`):
 
-| Metric | Official App (`60.5 kg`) | `S3LiteScale` (`60.5 kg`) | Official App (`60.4 kg`) | `S3LiteScale` (`60.4 kg`) |
+| Metric | Official App (`60.5 kg`) | `LibreS3Lite` (`60.5 kg`) | Official App (`60.4 kg`) | `LibreS3Lite` (`60.4 kg`) |
 |---|---|---|---|---|
 | **BMI** | `19.8` | `19.8` | `19.7` | `19.7` |
 | **Body Fat %** | `14.7%` | `14.7%` | `14.6%` | `14.6%` |
@@ -172,4 +172,4 @@ Tested on two real weigh-ins (`sex = 1` Male, `height = 175 cm`, `age = 42`, `sm
 
 ## 5. Multi-User Auto-Matching
 
-To assign incoming Wi-Fi weigh-ins across household profiles, `scripts/mqtt_bia_bridge.py` filters profiles within **±3.0 kg** of their last reading (or **±1.5 kg** when `weight <= 30.0 kg`). When multiple users fall into range, it narrows to **±1.5 kg** and disambiguates using smoothed impedance within **±50 Ω** and **±20 Ω**. Single matches assign automatically, while ambiguous or unknown readings publish to `picooc/s3lite/unassigned` and await confirmation via `picooc/s3lite/assign`.
+To assign incoming Wi-Fi weigh-ins across household profiles, `scripts/mqtt_bia_bridge.py` filters profiles within **±3.0 kg** of their last reading (or **±1.5 kg** when `weight <= 30.0 kg`). When a single candidate matches by weight and both current and stored impedance values are positive, an optional `IMP_SANITY_TOL` check (default `±150 Ohm`) guards against assigning a guest reading. When multiple users fall into weight range, it narrows to **±1.5 kg** and disambiguates using smoothed impedance within **±50 Ω** and **±20 Ω**. Ambiguous or unknown readings queue in `picooc/s3lite/unassigned` and await confirmation via `picooc/s3lite/assign`.
