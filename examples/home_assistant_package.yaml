@@ -1,4 +1,4 @@
-# Home Assistant Package for Picooc S3 Lite (S3LiteScale)
+# Home Assistant Package for Picooc S3 Lite (LibreS3Lite)
 # Place in /config/packages/picooc_s3_lite.yaml and ensure packages are enabled in configuration.yaml
 # Edit user_id values in the second automation to match your profiles.json IDs when using mqtt_bia_bridge.py
 
@@ -93,31 +93,83 @@ template:
           {% set h = states('input_number.picooc_height_cm') | float(175) %}
           {% set a = states('input_number.picooc_age') | int(35) %}
           {% set s = states('input_number.picooc_sex') | int(1) %}
-          {% if w > 0 and r > 0 and a >= 16 %}
-            {% set aw = [1, (w | int)] | max %}
-            {% set bmi = w / ((h / 100.0) ** 2) %}
-            {% set c_base = 0.7335 if s == 1 else 0.7785 %}
-            {% set c_1 = 9.28 if s == 1 else 10.985 %}
-            {% set c_2 = 0.495 if s == 1 else 0.515 %}
-            {% set d0 = c_base + (c_1 - 0.0767 * h + 0.0635 * a) / aw - (c_2 * (h ** 2)) / (r * w) + 1.732e-5 * r - 0.01 * r / w %}
-            {% set fat_ref = d0 * 100.0 %}
-            {% set high_fat = (fat_ref * 10) | round >= 290 %}
-            {% set high_bmi = (bmi * 10) | round > 249 %}
-            {% if a <= 50 and s == 1 and not high_fat and not high_bmi %}
-              {% if r >= 700 %}{% set cr = 28 %}{% elif r >= 650 %}{% set cr = 29 %}{% elif r >= 600 %}{% set cr = 30 %}{% elif r >= 550 %}{% set cr = 31 %}{% elif r >= 500 %}{% set cr = 33 %}{% else %}{% set cr = 35 %}{% endif %}
-            {% elif a <= 50 and s == 1 and not high_fat and high_bmi %}
-              {% if r >= 700 %}{% set cr = 27 %}{% elif r >= 650 %}{% set cr = 28 %}{% elif r >= 600 %}{% set cr = 29 %}{% elif r >= 550 %}{% set cr = 30 %}{% elif r >= 500 %}{% set cr = 24 %}{% else %}{% set cr = 31 %}{% endif %}
-            {% elif a <= 50 and s == 1 and high_fat %}
-              {% if r >= 700 %}{% set cr = 19 if high_bmi else 20 %}{% elif r >= 650 %}{% set cr = 20 if high_bmi else 21 %}{% elif r >= 600 %}{% set cr = 21 if high_bmi else 22 %}{% elif r >= 550 %}{% set cr = 22 if high_bmi else 23 %}{% elif r >= 500 %}{% set cr = 23 if high_bmi else 24 %}{% else %}{% set cr = 25 %}{% endif %}
-            {% elif a <= 50 and s == 0 and not high_fat %}
-              {% if r >= 700 %}{% set cr = 33 if high_bmi else 32 %}{% elif r >= 650 %}{% set cr = 34 %}{% elif r >= 600 %}{% set cr = 35 %}{% elif r >= 550 %}{% set cr = 36 %}{% elif r >= 500 %}{% set cr = 37 %}{% else %}{% set cr = 38 %}{% endif %}
+          {% if w > 0 and r > 0 and h > 0 %}
+            {% if a <= 15 %}
+              {% set c0 = -5.92 if s == 1 else -6.48 %}
+              {% set ffm = 0.406 * (h ** 2) / r + 0.0558 * h + 0.36 * w + c0 %}
+              {% set fat_ref = ((w - ffm) / w) * 100.0 %}
+              {% set lo_ref = 5.0 if s == 1 else 6.0 %}
+              {% set hi_ref = 62.2 if s == 1 else 68.7 %}
+              {{ ([hi_ref, [lo_ref, fat_ref] | max] | min if fat_ref >= lo_ref else fat_ref) | round(1) }}
             {% else %}
-              {% set cr = 30 %}
+              {% set aw = [1, (w | int)] | max %}
+              {% set bmi = w / ((h / 100.0) ** 2) %}
+              {% set c_base = 0.7335 if s == 1 else 0.7785 %}
+              {% set c_1 = 9.28 if s == 1 else 10.985 %}
+              {% set c_2 = 0.495 if s == 1 else 0.515 %}
+              {% set d0 = c_base + (c_1 - 0.0767 * h + 0.0635 * a) / aw - (c_2 * (h ** 2)) / (r * w) + 1.732e-5 * r - 0.01 * r / w %}
+              {% set ffm_16_50 = (1.0 - d0) * w %}
+              {% if s == 1 %}
+                {% set ffm_60 = 0.499 * (h ** 2) / r + 0.134 * w + 15.229 %}
+              {% else %}
+                {% set ffm_60 = 0.45954 * (h ** 2) / r + 0.204 * w + 0.05113 * h + 0.00667 * r - 0.04233 * a - 2.66775 %}
+              {% endif %}
+              {% if a <= 50 %}
+                {% set ffm = ffm_16_50 %}
+              {% elif a <= 60 %}
+                {% set ffm = ((60 - a) * ffm_16_50 + (a - 50) * ffm_60) / 10.0 %}
+              {% else %}
+                {% set ffm = ffm_60 %}
+              {% endif %}
+              {% set fat_ref = ((w - ffm) / w) * 100.0 %}
+              {% set high_fat = (fat_ref * 10) | round >= 290 %}
+              {% set high_bmi = (bmi * 10) | round > 249 %}
+              {% if a <= 50 and s == 1 %}
+                {% if high_fat and high_bmi %}
+                  {% if r >= 700 %}{% set cr = 19 %}{% elif r >= 650 %}{% set cr = 20 %}{% elif r >= 600 %}{% set cr = 21 %}{% elif r >= 550 %}{% set cr = 22 %}{% elif r >= 500 %}{% set cr = 23 %}{% else %}{% set cr = 25 %}{% endif %}
+                {% elif high_fat %}
+                  {% if r >= 700 %}{% set cr = 20 %}{% elif r >= 650 %}{% set cr = 21 %}{% elif r >= 600 %}{% set cr = 22 %}{% elif r >= 550 %}{% set cr = 23 %}{% elif r >= 500 %}{% set cr = 24 %}{% else %}{% set cr = 25 %}{% endif %}
+                {% elif high_bmi %}
+                  {% if r >= 700 %}{% set cr = 27 %}{% elif r >= 650 %}{% set cr = 28 %}{% elif r >= 600 %}{% set cr = 29 %}{% elif r >= 550 %}{% set cr = 30 %}{% elif r >= 500 %}{% set cr = 24 %}{% else %}{% set cr = 31 %}{% endif %}
+                {% else %}
+                  {% if r >= 700 %}{% set cr = 28 %}{% elif r >= 650 %}{% set cr = 29 %}{% elif r >= 600 %}{% set cr = 30 %}{% elif r >= 550 %}{% set cr = 31 %}{% elif r >= 500 %}{% set cr = 33 %}{% else %}{% set cr = 35 %}{% endif %}
+                {% endif %}
+              {% elif a <= 50 and s == 0 %}
+                {% if high_fat and high_bmi %}
+                  {% if r >= 700 %}{% set cr = 25 %}{% elif r >= 650 %}{% set cr = 26 %}{% elif r >= 600 %}{% set cr = 27 %}{% elif r >= 550 %}{% set cr = 28 %}{% elif r >= 500 %}{% set cr = 29 %}{% elif r >= 400 %}{% set cr = 30 %}{% else %}{% set cr = 31 %}{% endif %}
+                {% elif high_fat %}
+                  {% if r >= 700 %}{% set cr = 26 %}{% elif r >= 650 %}{% set cr = 27 %}{% elif r >= 600 %}{% set cr = 28 %}{% elif r >= 550 %}{% set cr = 29 %}{% elif r >= 500 %}{% set cr = 30 %}{% else %}{% set cr = 31 %}{% endif %}
+                {% elif high_bmi %}
+                  {% if r >= 700 %}{% set cr = 33 %}{% elif r >= 650 %}{% set cr = 34 %}{% elif r >= 600 %}{% set cr = 35 %}{% elif r >= 550 %}{% set cr = 36 %}{% elif r >= 500 %}{% set cr = 37 %}{% else %}{% set cr = 38 %}{% endif %}
+                {% else %}
+                  {% if r >= 700 %}{% set cr = 32 %}{% elif r >= 650 %}{% set cr = 34 %}{% elif r >= 600 %}{% set cr = 35 %}{% elif r >= 550 %}{% set cr = 36 %}{% elif r >= 500 %}{% set cr = 37 %}{% else %}{% set cr = 38 %}{% endif %}
+                {% endif %}
+              {% elif s == 1 %}
+                {% if high_fat and high_bmi %}
+                  {% if r >= 700 %}{% set cr = 25 %}{% elif r >= 650 %}{% set cr = 26 %}{% elif r >= 600 %}{% set cr = 27 %}{% elif r >= 550 %}{% set cr = 28 %}{% elif r >= 500 %}{% set cr = 29 %}{% else %}{% set cr = 30 %}{% endif %}
+                {% elif high_fat %}
+                  {% if r >= 700 %}{% set cr = 29 %}{% elif r >= 650 %}{% set cr = 31 %}{% elif r >= 600 %}{% set cr = 30 %}{% elif r >= 550 %}{% set cr = 28 %}{% elif r >= 500 %}{% set cr = 24 %}{% else %}{% set cr = 30 %}{% endif %}
+                {% elif high_bmi %}
+                  {% if r >= 700 %}{% set cr = 33 %}{% elif r >= 650 %}{% set cr = 34 %}{% elif r >= 600 %}{% set cr = 35 %}{% elif r >= 550 %}{% set cr = 36 %}{% elif r >= 500 %}{% set cr = 37 %}{% elif r >= 400 %}{% set cr = 37 %}{% else %}{% set cr = 38 %}{% endif %}
+                {% else %}
+                  {% if r >= 700 %}{% set cr = 33 %}{% elif r >= 650 %}{% set cr = 34 %}{% elif r >= 600 %}{% set cr = 35 %}{% elif r >= 550 %}{% set cr = 36 %}{% elif r >= 500 %}{% set cr = 37 %}{% elif r >= 400 %}{% set cr = 38 %}{% else %}{% set cr = 41 %}{% endif %}
+                {% endif %}
+              {% else %}
+                {% if high_fat and high_bmi %}
+                  {% if r >= 700 %}{% set cr = 25 %}{% elif r >= 650 %}{% set cr = 26 %}{% elif r >= 600 %}{% set cr = 27 %}{% elif r >= 550 %}{% set cr = 28 %}{% elif r >= 500 %}{% set cr = 29 %}{% else %}{% set cr = 30 %}{% endif %}
+                {% elif high_fat %}
+                  {% if r >= 700 %}{% set cr = 29 %}{% elif r >= 650 %}{% set cr = 31 %}{% elif r >= 600 %}{% set cr = 33 %}{% elif r >= 550 %}{% set cr = 35 %}{% elif r >= 500 %}{% set cr = 36 %}{% elif r >= 400 %}{% set cr = 37 %}{% else %}{% set cr = 38 %}{% endif %}
+                {% elif high_bmi %}
+                  {% if r >= 700 %}{% set cr = 33 %}{% elif r >= 650 %}{% set cr = 34 %}{% elif r >= 600 %}{% set cr = 35 %}{% elif r >= 550 %}{% set cr = 36 %}{% elif r >= 500 %}{% set cr = 37 %}{% else %}{% set cr = 39 %}{% endif %}
+                {% else %}
+                  {% if r >= 700 %}{% set cr = 33 %}{% elif r >= 650 %}{% set cr = 34 %}{% elif r >= 600 %}{% set cr = 35 %}{% elif r >= 550 %}{% set cr = 36 %}{% elif r >= 500 %}{% set cr = 37 %}{% elif r >= 400 %}{% set cr = 38 %}{% else %}{% set cr = 41 %}{% endif %}
+                {% endif %}
+              {% endif %}
+              {% set fat = (c_base + (c_1 - 0.0767 * h + 0.0635 * a) / aw - (c_2 * (h ** 2)) / (r * w) + 1.732e-5 * r - (cr / 1e8) * (r ** 2)) * 100.0 %}
+              {% set lo = 2.4 if s == 1 else 3.6 %}
+              {% set hi = 62.2 if s == 1 else 68.7 %}
+              {{ [hi, [lo, fat] | max] | min | round(1) }}
             {% endif %}
-            {% set fat = (c_base + (c_1 - 0.0767 * h + 0.0635 * a) / aw - (c_2 * (h ** 2)) / (r * w) + 1.732e-5 * r - (cr / 1e8) * (r ** 2)) * 100.0 %}
-            {% set lo = 2.4 if s == 1 else 3.6 %}
-            {% set hi = 62.2 if s == 1 else 68.7 %}
-            {{ [hi, [lo, fat] | max] | min | round(1) }}
           {% else %}
             0
           {% endif %}
@@ -133,7 +185,7 @@ template:
           {% set h = states('input_number.picooc_height_cm') | float(175) %}
           {% set a = states('input_number.picooc_age') | int(35) %}
           {% set s = states('input_number.picooc_sex') | int(1) %}
-          {% if w > 0 and r > 0 and a >= 16 %}
+          {% if w > 0 and r > 0 and h > 0 and a >= 16 %}
             {% set tbw = 0.3674 * (h ** 2) / r + 0.17531 * w - 0.11 * a + 2.83 * s + 6.53 %}
             {% set cap = 73.8 if s == 1 else 72.8 %}
             {{ [cap, (tbw / w) * 100.0] | min | round(1) }}
@@ -183,7 +235,7 @@ template:
           {% set h = states('input_number.picooc_height_cm') | float(175) %}
           {% set a = states('input_number.picooc_age') | int(35) %}
           {% set s = states('input_number.picooc_sex') | int(1) %}
-          {% if w > 0 and r > 0 and a >= 18 %}
+          {% if w > 0 and r > 0 and h > 0 and a >= 18 %}
             {% if s == 1 %}
               {% set smm = 0.3315 * (h ** 2) / r + 0.119 * w - 0.0355 * a + 4.4509 %}
               {% set pct = (smm / w) * 100.0 %}
@@ -221,7 +273,7 @@ template:
           {% set r = ((raw_r / 10.0) + 0.5) | int * 10 %}
           {% set h = states('input_number.picooc_height_cm') | float(175) %}
           {% set a = states('input_number.picooc_age') | int(35) %}
-          {% if w > 0 and r > 0 %}
+          {% if w > 0 and r > 0 and h > 0 %}
             {% set bmi = w / ((h / 100.0) ** 2) %}
             {% set raw = ((9400.0 * bmi + 31.0 * r + 1049.0 * a - 210772.0) / 1000.0) | int %}
             {% set clamped = [65535, [0, raw] | max] | min %}
@@ -240,16 +292,22 @@ template:
           {% set h = states('input_number.picooc_height_cm') | float(175) %}
           {% set a = states('input_number.picooc_age') | int(35) %}
           {% set s = states('input_number.picooc_sex') | int(1) %}
-          {% if w > 0 and fat > 0 %}
+          {% if w > 0 and fat > 0 and h > 0 %}
             {% set ffm = w * (1.0 - fat / 100.0) %}
             {% set fm = w * fat / 100.0 %}
             {% set bmi = w / ((h / 100.0) ** 2) %}
             {% if s == 1 %}
-              {% if a <= 30 %}{% set bmr1 = 14.4 * w + 3.13 * h + 113.0 %}
+              {% if a <= 3 %}{% set bmr1 = 28.2 * w + 8.59 * h - 371.0 %}
+              {% elif a <= 10 %}{% set bmr1 = 15.1 * w + 3.13 * h + 306.0 %}
+              {% elif a <= 17 %}{% set bmr1 = 15.6 * w + 2.66 * h + 299.0 %}
+              {% elif a <= 30 %}{% set bmr1 = 14.4 * w + 3.13 * h + 113.0 %}
               {% elif a <= 60 %}{% set bmr1 = 11.4 * w + 5.41 * h - 137.0 %}
               {% else %}{% set bmr1 = 11.4 * w + 5.41 * h - 256.0 %}{% endif %}
             {% else %}
-              {% if a <= 30 %}{% set bmr1 = 10.4 * w + 6.15 * h - 282.0 %}
+              {% if a <= 3 %}{% set bmr1 = 30.4 * w + 7.03 * h - 287.0 %}
+              {% elif a <= 10 %}{% set bmr1 = 15.9 * w + 2.10 * h + 349.0 %}
+              {% elif a <= 17 %}{% set bmr1 = 9.4 * w + 2.49 * h + 462.0 %}
+              {% elif a <= 30 %}{% set bmr1 = 10.4 * w + 6.15 * h - 282.0 %}
               {% elif a <= 60 %}{% set bmr1 = 8.18 * w + 5.02 * h - 11.6 %}
               {% else %}{% set bmr1 = 8.52 * w + 4.21 * h + 10.7 %}{% endif %}
             {% endif %}
