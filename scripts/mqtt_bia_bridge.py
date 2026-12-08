@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Picooc S3 Lite: MQTT BIA Bridge & Multi-User Auto-Matcher
+Picooc S3 Lite (LibreS3Lite): MQTT BIA Bridge & Multi-User Auto-Matcher
 Subscribes to raw ESP8266 scale JSON and manual assignment topic (picooc/s3lite/assign),
 supports metric/imperial profiles (height_cm or height_ft_in), computes all BIA metrics,
 and publishes per-user state to Home Assistant (MQTT Discovery) and openScale sync.
@@ -24,6 +24,7 @@ BASE_TOPIC = os.getenv("BASE_TOPIC", "picooc/s3lite/users")
 AMBIGUOUS_TOPIC = os.getenv("AMBIGUOUS_TOPIC", "picooc/s3lite/unassigned")
 PROFILES_PATH = os.getenv("PROFILES_PATH", os.path.join(os.path.dirname(__file__), "profiles.json"))
 AMBIGUOUS_WEBHOOK = os.getenv("AMBIGUOUS_WEBHOOK", "")
+IMP_SANITY_TOL = int(os.getenv("IMP_SANITY_TOL", "150"))
 
 DEFAULT_PROFILES = [
     {
@@ -43,13 +44,14 @@ DEFAULT_PROFILES = [
 
 
 def get_profile_height_cm(user: dict) -> float:
-    if "height_cm" in user and float(user["height_cm"]) > 0:
-        return float(user["height_cm"])
-    if "height_ft_in" in user:
+    h_cm = user.get("height_cm")
+    if h_cm is not None and str(h_cm).strip() != "":
+        return parse_height_cm(float(h_cm), imperial=False)
+    if user.get("height_ft_in"):
         return parse_height_cm(user["height_ft_in"], imperial=True)
-    if "height_in" in user:
+    if user.get("height_in"):
         return parse_height_cm(user["height_in"], imperial=True)
-    return 170.0
+    raise ValueError(f"Profile '{user.get('id', '?')}' is missing a valid height")
 
 
 def load_profiles():
@@ -79,7 +81,11 @@ def match_user(profiles, weight_kg, raw_imp):
     if len(candidates) == 0:
         return None, "unknown_weight"
     if len(candidates) == 1:
-        return candidates[0], "exact_weight"
+        cand = candidates[0]
+        if IMP_SANITY_TOL > 0 and raw_imp > 0 and cand.get("last_imp", 0) > 0:
+            if abs(cand["last_imp"] - raw_imp) > IMP_SANITY_TOL:
+                return None, "impedance_mismatch"
+        return cand, "exact_weight"
 
     candidates.sort(key=lambda p: abs(p["last_weight"] - weight_kg))
     best_w = candidates[0]["last_weight"]
@@ -142,7 +148,7 @@ def publish_ha_user_discovery(client, user):
             "device": {
                 "identifiers": [f"s3lite_user_{uid}"],
                 "name": f"Picooc S3 Lite ({uname})",
-                "manufacturer": "Picooc / S3LiteScale",
+                "manufacturer": "Picooc / LibreS3Lite",
                 "model": "S3 Lite BIA Profile",
             },
         }
@@ -158,8 +164,13 @@ def publish_ha_user_discovery(client, user):
 
 def process_and_publish(client, profiles, user, weight_kg, raw_imp, now_ts, reason):
     anchor_w = int(user.get("anchor_weight") or 0)
-    h_cm = get_profile_height_cm(user)
-    metrics = analyze(user["sex"], user["age"], h_cm, weight_kg, raw_imp, anchor_w)
+    try:
+        h_cm = get_profile_height_cm(user)
+        metrics = analyze(user["sex"], user["age"], h_cm, weight_kg, raw_imp, anchor_w)
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Profile/BIA validation error for '{user.get('id', '?')}': {exc}")
+        return False
+
     metrics["user_id"] = user["id"]
     metrics["user_name"] = user["name"]
     metrics["match_reason"] = reason
@@ -176,19 +187,21 @@ def process_and_publish(client, profiles, user, weight_kg, raw_imp, now_ts, reas
 
     state_topic = f"{BASE_TOPIC}/{user['id']}/state"
     client.publish(state_topic, json.dumps(metrics), retain=True)
-    print(f"Published for {user['name']} ({reason}): {metrics['weight_kg']} kg, {metrics['body_fat_pct']}% fat")
+    fat_str = f"{metrics['body_fat_pct']}% fat" if metrics["body_fat_pct"] is not None else "no BIA"
+    print(f"Published for {user['name']} ({reason}): {metrics['weight_kg']} kg, {fat_str}")
 
     os_topic = user.get("openscale_topic", "")
     if os_topic:
-        os_payload = {
-            "date": now_ts * 1000,
-            "weight": metrics["weight_kg"],
-            "fat": metrics["body_fat_pct"],
-            "water": metrics["water_pct"],
-            "muscle": metrics["muscle_pct"],
-            "bone": metrics["bone_mass_kg"],
-        }
+        os_payload = {"date": now_ts * 1000, "weight": metrics["weight_kg"]}
+        if metrics["body_fat_pct"] is not None:
+            os_payload.update({
+                "fat": metrics["body_fat_pct"],
+                "water": metrics["water_pct"],
+                "muscle": metrics["muscle_pct"],
+                "bone": metrics["bone_mass_kg"],
+            })
         client.publish(os_topic, json.dumps(os_payload), retain=False)
+    return True
 
 
 def notify_ambiguous(payload):
@@ -217,10 +230,10 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
 def on_message(client, userdata, msg):
     profiles = load_profiles()
     userdata["profiles"] = profiles
+    pending_queue = userdata["pending_unassigned"]
 
     if msg.topic == ASSIGN_TOPIC:
-        pending = userdata.get("last_unassigned")
-        if not pending:
+        if not pending_queue:
             print("No pending unassigned measurement to assign")
             return
         try:
@@ -230,19 +243,20 @@ def on_message(client, userdata, msg):
             print(f"Bad assign payload: {exc}")
             return
         if target_id in ("", "guest", "ignore"):
-            userdata["last_unassigned"] = None
+            pending_queue.pop()
             print("Pending weigh-in discarded as guest")
             return
         user = next((p for p in profiles if p["id"] == target_id), None)
         if not user:
             print(f"Unknown user_id in assign: {target_id}")
             return
-        process_and_publish(
+        pending = pending_queue[-1]
+        if process_and_publish(
             client, profiles, user,
             pending["weight_kg"], pending["impedance_ohm"], pending["meas_utc"],
             "manual_assign"
-        )
-        userdata["last_unassigned"] = None
+        ):
+            pending_queue.pop()
         return
 
     try:
@@ -253,7 +267,8 @@ def on_message(client, userdata, msg):
         print(f"Bad payload: {exc}")
         return
 
-    now_ts = int(raw.get("meas_utc") or time.time())
+    raw_utc = int(raw.get("meas_utc") or 0)
+    now_ts = raw_utc if raw_utc >= 1700000000 else int(time.time())
     user, reason = match_user(profiles, weight_kg, raw_imp)
 
     if not user:
@@ -265,19 +280,20 @@ def on_message(client, userdata, msg):
             "meas_utc": now_ts,
             "candidates": [p["id"] for p in profiles],
         }
-        userdata["last_unassigned"] = ambiguous_payload
+        pending_queue.append(ambiguous_payload)
+        if len(pending_queue) > 10:
+            pending_queue.pop(0)
         client.publish(AMBIGUOUS_TOPIC, json.dumps(ambiguous_payload), retain=False)
         notify_ambiguous(ambiguous_payload)
         print(f"Unassigned weigh-in ({reason}): {weight_kg} kg, {raw_imp} Ohm")
         return
 
-    userdata["last_unassigned"] = None
     process_and_publish(client, profiles, user, weight_kg, raw_imp, now_ts, reason)
 
 
 def main():
     profiles = load_profiles()
-    userdata = {"profiles": profiles, "last_unassigned": None}
+    userdata = {"profiles": profiles, "pending_unassigned": []}
     cb_api = getattr(mqtt, "CallbackAPIVersion", None)
     client = mqtt.Client(cb_api.VERSION2, userdata=userdata) if cb_api else mqtt.Client(userdata=userdata)
 
