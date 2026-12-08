@@ -55,6 +55,22 @@ Mobile health sync works cloud-free on Android via **MQTT -> `openScale sync` ->
 
 ---
 
+## Requirements & Important Caveats
+
+**Local server or broker required (no standalone phone mode).** The scale has no Bluetooth (`BLE`), no built-in BIA calculator, and no mobile app of its own. The `ESP8266EX` stays powered off between weigh-ins, wakes for roughly 1.5 seconds to push raw weight and impedance to an **MQTT broker** or a local **`http://` Webhook**, and powers down again. You need a receiver on your network such as Home Assistant, Mosquitto on a home server or Raspberry Pi (on Android, running Mosquitto in `Termux` is an advanced workaround, while iOS requires an external server).
+
+**Hardware revision and `2.4 GHz` Wi-Fi only.** Only the **`ESP8266EX`** hardware revision is supported (later WinnerMicro revisions are incompatible). The radio supports `2.4 GHz` Wi-Fi only, and router client isolation (`AP Isolation`) must be disabled so the scale can reach your LAN broker.
+
+**Plain TCP only and static IP recommended.** To preserve `4 x AAA` battery life and achieve 1.2-second upload cycles, TLS is disabled (`https://` webhooks and `mqtts://` brokers are not supported). Assigning a static IP outside your router's DHCP pool is strongly recommended to avoid multi-second DHCP delays on every weigh-in.
+
+**Web portal availability and admin credentials.** Because the main MCU cuts power to the `ESP8266EX` after each session, the web UI is offline during normal operation. Open it by holding the scale's reset button (`cmd 0x5C` starts `LibreS3Lite-Setup` with Wi-Fi password `libres3lite` and default portal login `admin` / `libres3lite`) or by sending a retained `1` to `<mqttTopic>/ota` for LAN OTA on the next weigh-in (auto-reboots after 5 minutes idle). Note that holding the hardware reset button does not reset a custom portal password, so losing it requires reflashing via UART.
+
+**Offline buffer, minimum weight filter, and weight-only reads.** If Wi-Fi or the broker is unreachable for 18 seconds, up to 64 CRC-protected measurements are buffered in `LittleFS` and flushed on the next successful weigh-in. Readings below `3.0 kg` are ignored by default to filter accidental taps (configurable in the portal, set `0` to disable). Stepping on the scale with socks (`impedance = 0`) yields weight, BMI, and ideal weight only, with no synthetic BIA estimates.
+
+**Stock Picooc app stops working.** Flashing `LibreS3Lite` disconnects the scale from Picooc's vendor servers. Returning to stock firmware is only possible by restoring your pre-flash 4 MB SPI backup.
+
+---
+
 ## Repository Contents
 
 | File | Contents |
