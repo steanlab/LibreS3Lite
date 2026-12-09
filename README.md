@@ -84,3 +84,13 @@ Mobile health sync works cloud-free on Android via **MQTT -> `openScale sync` ->
 | [`docs/BIA_ALGORITHMS.md`](docs/BIA_ALGORITHMS.md) | Complete BIA equations, healthy reference thresholds, and multi-user matching logic |
 | [`docs/SETUP_HA_MQTT.md`](docs/SETUP_HA_MQTT.md) | Setup guide for Home Assistant, Mosquitto (alongside Zigbee2MQTT), `openScale sync`, and Apple Health |
 | [`LICENSE`](LICENSE) | MIT License |
+
+---
+
+## Press & Media
+
+| Publication / Platform | Article / Page | Date |
+|---|---|---|
+| **Electronics For You** | [New Firmware Keeps A Smart Scale Off The Cloud](https://www.electronicsforu.com/news/new-firmware-keeps-a-smart-scale-off-the-cloud) | Dec 2026 |
+| **Open Source For You** | [Open-Source Firmware Brings Local Control To Picooc Smart Scales](https://www.opensourceforu.com/2026/12/open-source-firmware-brings-local-control-to-picooc-smart-scales/) | Dec 2026 |
+| **Hackaday.io** | [LibreS3Lite: Open Firmware for Picooc S3 Lite](https://hackaday.io/project/207586-libres3lite-open-firmware-for-picooc-s3-lite) | Dec 2026 |
