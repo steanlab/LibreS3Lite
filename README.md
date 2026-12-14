@@ -94,5 +94,4 @@ Mobile health sync works cloud-free on Android via **MQTT -> `openScale sync` ->
 | **Electronics For You** | [New Firmware Keeps A Smart Scale Off The Cloud](https://www.electronicsforu.com/news/new-firmware-keeps-a-smart-scale-off-the-cloud) | Dec 2026 |
 | **Open Source For You** | [Open-Source Firmware Brings Local Control To Picooc Smart Scales](https://www.opensourceforu.com/2026/12/open-source-firmware-brings-local-control-to-picooc-smart-scales/) | Dec 2026 |
 | **Hackaday.io** | [LibreS3Lite: Open Firmware for Picooc S3 Lite](https://hackaday.io/project/207586-libres3lite-open-firmware-for-picooc-s3-lite) | Dec 2026 |
-| **Soth.pl** | [Oprogramowanie ZBee154 zamienia elektroniczne etykiety cenowe Hanshow w wyświetlacze Zigbee](https://soth.pl/news/oprogramowanie-zbee154-zamienia-elektroniczne-etykiety-cenowe-hanshow-w-wyswietlacze-zigbee) | Dec 2026 |
 | **LockerGnome** | [LibreS3Lite Evicts the Cloud From Picooc S3 Lite Smart Scales and Turns Them Into Local Home Assistant Gear](https://lockergnome.com/libres3lite-evicts-cloud-picooc-s3-lite-smart-scales/) | Dec 2026 |
