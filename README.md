@@ -1,5 +1,14 @@
 # LibreS3Lite: Open-Source Firmware & Local BIA Stack for Picooc S3 Lite
 
+[![Release](https://img.shields.io/github/v/release/steanlab/LibreS3Lite)](https://github.com/steanlab/LibreS3Lite/releases)
+[![License](https://img.shields.io/github/license/steanlab/LibreS3Lite)](LICENSE)
+![ESP8266](https://img.shields.io/badge/ESP8266EX-only-E7352C?logo=espressif&logoColor=white)
+![PlatformIO](https://img.shields.io/badge/PlatformIO-esp12e-F5822A?logo=platformio&logoColor=white)
+![MQTT](https://img.shields.io/badge/MQTT-Auto--Discovery-660066?logo=mqtt&logoColor=white)
+![HA](https://img.shields.io/badge/Home%20Assistant-supported-18BCF2?logo=homeassistant&logoColor=white)
+![Cloud](https://img.shields.io/badge/Cloud-none-success)
+![TLS](https://img.shields.io/badge/TLS-not%20supported-lightgrey)
+
 An open-source project (MIT License) providing cloud-free firmware and a complete local body composition calculation stack for the **Picooc S3 Lite** Wi-Fi smart scale (`ESP8266EX` revision). It preserves **100% of the scale's hardware capabilities** (weight measurement, 50 kHz bioelectrical impedance analysis [BIA], RTC synchronization, offline flash buffering, on-screen Wi-Fi status icons, and button-triggered Wi-Fi reset) while routing all data through standard local-first ecosystems: MQTT with Home Assistant Auto-Discovery, JSON Webhooks, Android Health Connect / Google Fit via `openScale sync`, Apple Health, InfluxDB, and Grafana.
 
 ---
