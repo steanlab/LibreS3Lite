@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "LibreS3Lite: Cloud-Free Firmware and Local 50 kHz BIA Engine for Picooc S3 Lite"
+message: "If you use this firmware, protocol reverse-engineering, or BIA calculation stack in your work, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: Besarab
+    given-names: Siarhei
+    orcid: "https://orcid.org/0000-0002-7474-9044"
+abstract: "Open-source ESP8266EX firmware and local 10-metric 50 kHz bioelectrical impedance analysis (BIA) calculation engine for Picooc S3 Lite Wi-Fi smart scales with MQTT Auto-Discovery, Home Assistant integration, webhooks, and offline buffering."
+repository-code: "https://github.com/steanlab/LibreS3Lite"
+license: MIT
+keywords:
+  - esp8266
+  - bioelectrical-impedance-analysis
+  - smart-scale
+  - home-assistant
+  - mqtt
+  - reverse-engineering
+  - local-first
+# version: "1.0.0"
+# date-released: "2026-12-09"
